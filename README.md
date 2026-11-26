@@ -145,6 +145,132 @@ curl -sS "$BASE/api/v1/reservations/reservation_xxx?at_version=8"
                      "exit_at": "2026-12-01T08:07:00Z"}]}]
 ```
 
+## 施工占道费用担保与核销（财务）
+
+许可获批时账上必须已有足额担保；提前撤回只释放不再计费的部分，已发生但未入账的费用仍留有
+担保；财务可把某申请人核销到指定已结束日期，把费用从合格资金中实扣入账。
+
+### 费用标准与计费单位
+
+- **一次性统一费率**：`POST /api/v1/finance/enable` 一次性设定"每条路段、每个 UTC 日期"
+  同一个正整数金额 `daily_rate`。启用后不可更改。
+- **不追收**：启用前已批准的许可永不产生费用；启用后按**申请人**分别记账。
+- **计费单位**：同一许可的**一个路段 + 一个 UTC 日期**为一个单位，金额恰为 `daily_rate`，
+  与当天占用几个窗口、多少分钟无关。半开窗口 `[start, end)` 与当天有实际交集才计费，结束于
+  午夜整点的窗口不计入次日。**同一许可同路段同日只计一次；不同许可各自计费。**
+
+### 资金与凭单
+
+所有入金、补贴发放与退现都通过财务凭单 `POST /api/v1/finance/vouchers` 完成，不接支付渠道。
+
+| 凭单类型 `kind` | 入账形式 | 使用范围 |
+| --- | --- | --- |
+| `deposit` | 现金资金 | 无范围限制，可用于任意路段与日期 |
+| `subsidy` | 补贴资金 | 只能用于 `edges` 指定路段（空 = 全部）与 `coverage_start_day`..`coverage_end_day`（含首尾） |
+| `refund` | 退现 | 只能退现金，且退款后账上仍须足额覆盖全部未入账费用 |
+
+- **原样重试幂等**：同一 `voucher_id` 内容完全相同 → 返回 200 `duplicate=true`，不重复记账。
+  同一 `voucher_id` 内容不同 → 400 拒绝。
+- **补贴不得退款**：可退金额只来自现金。
+- **费用可由多笔资金分担**：一个计费单位可同时由补贴与现金按分位承担。
+
+### 批准与撤回的担保校验
+
+- **批准前**：除现有道路可达性检查与车辆预约冲突检查外，还要求——计入本次申请的单位后，该
+  申请人账上资金仍能**同时覆盖其所有尚未入账的费用**（旧单位 + 本次）。不足则 `approved=false`
+  且 `reason=insufficient_funds`，不写事件、不产生许可变更。
+- **撤回**：沿用原有"只截断未来占用"语义，`active_windows` 在撤回时刻截断，因此未来不再计费
+  的部分随之释放；已发生但尚未入账的部分仍留在未入账集合中，担保不受影响。
+
+### 结算（核销）
+
+`POST /api/v1/finance/settlements`：把某申请人结算到指定 UTC 日期（含当天）。
+
+- 只能结算**已经结束**的日期（`through_day < 今天`），且**不能倒退**（不得早于上次结算截止日）。
+- 结算按水印推进：一旦某日结算，该日及之前永久封闭，后续**新批准或撤回都不会改动已结算日期的
+  计费结果**；同一天重复结算为幂等空操作（200，`created=false`）。
+- **来源优先级**：尽量用补贴核销本期费用，但不让仍待入账的费用失去足额覆盖；补贴实扣总额
+  相同时，按登记顺序优先多扣较早登记的补贴；不足部分由现金承担。
+- 账单列出本次入账的每个 `(许可, 路段, 日期, 金额)`，以及各资金来源（`sources`）实扣金额。
+  已入账费用与来源此后不再变更。
+
+### 财务接口
+
+| 方法 & 路径 | 说明 |
+| --- | --- |
+| `POST /api/v1/finance/enable` | 一次性设定统一日费率（启用前许可不追收） |
+| `POST /api/v1/finance/vouchers` | 入金 / 发放补贴 / 退现凭单（幂等，同号异容拒绝） |
+| `GET  /api/v1/finance/vouchers?applicant=&at_version=` | 凭单列表（可查历史） |
+| `POST /api/v1/finance/settlements` | 结算到指定已结束 UTC 日期（含当天，不倒退） |
+| `GET  /api/v1/finance/bills?applicant=&at_version=` | 已出账单列表 |
+| `GET  /api/v1/finance/bills/{id}?applicant=&at_version=` | 单个账单明细 |
+| `GET  /api/v1/finance/status?applicant=&at_version=` | 账面余额、各资金来源余额、未入账金额、最多可退现金 |
+
+### 使用示例（curl）
+
+```bash
+BASE=http://127.0.0.1:8000
+head() { curl -sS "$BASE/api/v1/versions/head" | python3 -c 'import sys,json;print(json.load(sys.stdin)["head_version"])'; }
+
+# 1) 启用财务：每条路每天 100
+curl -sS -X POST "$BASE/api/v1/finance/enable" -H 'Content-Type: application/json' \
+  -d "{\"expected_version\":$(head),\"daily_rate\":100}"
+
+# 2) 预缴现金 + 发放补贴（仅 e2，2026-11-01..2026-11-30）
+curl -sS -X POST "$BASE/api/v1/finance/vouchers" -H 'Content-Type: application/json' -d "{
+  \"expected_version\":$(head),\"voucher_id\":\"dep-1\",\"kind\":\"deposit\",
+  \"applicant\":\"acme\",\"amount\":1000}"
+curl -sS -X POST "$BASE/api/v1/finance/vouchers" -H 'Content-Type: application/json' -d "{
+  \"expected_version\":$(head),\"voucher_id\":\"sub-1\",\"kind\":\"subsidy\",
+  \"applicant\":\"acme\",\"amount\":500,\"edges\":[\"e2\"],
+  \"coverage_start_day\":\"2026-11-01\",\"coverage_end_day\":\"2026-11-30\"}"
+
+# 3) 提交并批准许可（资金不足则 approved=false, reason=insufficient_funds）
+# ... POST /api/v1/permits, POST /api/v1/permits/{id}/approve
+
+# 4) 结算到某个已结束的 UTC 日期（含当天）
+curl -sS -X POST "$BASE/api/v1/finance/settlements" -H 'Content-Type: application/json' -d "{
+  \"expected_version\":$(head),\"applicant\":\"acme\",\"through_day\":\"2026-11-15\"}"
+
+# 5) 账面余额与最多可退现金
+curl -sS "$BASE/api/v1/finance/status?applicant=acme"
+```
+
+### 典型账单响应
+
+```json
+{
+  "version": 20,
+  "created": true,
+  "applicant": "acme",
+  "through_day": "2026-11-15",
+  "bill": {
+    "bill_id": "bill_ab12",
+    "through_day": "2026-11-15",
+    "total_charged": 200,
+    "total_subsidy": 100,
+    "total_cash": 100,
+    "lines": [
+      {"permit_id": "permit_..", "edge_id": "e2", "day": "2026-11-14",
+       "rate": 100, "charges": [{"fund_id": "fund_..", "amount": 100}]},
+      {"permit_id": "permit_..", "edge_id": "e3", "day": "2026-11-15",
+       "rate": 100, "charges": [{"fund_id": "fund_..", "amount": 100}]}
+    ],
+    "sources": [
+      {"fund_id": "fund_..", "fund_kind": "subsidy", "amount": 100, "registered_version": 13},
+      {"fund_id": "fund_..", "fund_kind": "cash", "amount": 100, "registered_version": 12}
+    ]
+  }
+}
+```
+
+### 一致性
+
+- 财务操作复用同一事件日志与单调版本，全部写入走 `BEGIN IMMEDIATE` 且携带
+  `expected_version`；拒绝不留下任何账款或许可的半变更。
+- 并发批准、退现、结算都不会多批、多退或重复扣款（版本冲突 409）。
+- 服务重启后由事件重放重建资金、账单与可退金额，结果不变。
+
 ## 时间语义
 
 - 所有时间必须带时区（naive datetime 返回 422），内部统一 UTC。
@@ -161,11 +287,11 @@ app/
   models.py     # Window / Network / Permit / Closure / Snapshot 等纯领域模型
   errors.py     # DomainError(400) / ConflictError(409)
   store.py      # SQLite 只追加事件存储与重放
-  engine.py     # BFS 可达性、原子时间切片、申请评估、协调分类、行程规划（纯函数）
+  engine.py     # BFS 可达性、原子时间切片、申请评估、协调分类、行程规划、财务分配（纯函数）
   service.py    # 事务编排与业务校验
   schemas.py    # Pydantic 入参/出参模型
   api.py        # FastAPI 路由与异常映射，create_app(db_path) 工厂
-tests/          # 49 个 pytest 用例（HTTP 端到端 + 真实线程并发 + 预约/中断/续订）
+tests/          # 88 个 pytest 用例（HTTP 端到端 + 真实线程并发 + 预约/中断/续订 + 财务担保/核销）
 scripts/smoke.sh
 ```
 
@@ -206,6 +332,11 @@ bash scripts/smoke.sh            # 需要先启动服务器
 | `POST /api/v1/network/reservations` | 一次性配置可预约路段与通行时长 |
 | `POST /api/v1/reservations/plan` / `POST /api/v1/reservations` | 行程干跑 / 办理预约 |
 | `GET  /api/v1/reservations` / `/{id}` / `POST /{id}/renew` | 预约查询与停靠点续订 |
+| `POST /api/v1/finance/enable` | 一次性设定统一日费率 |
+| `POST /api/v1/finance/vouchers` | 入金 / 补贴 / 退现凭单（幂等） |
+| `POST /api/v1/finance/settlements` | 结算到指定已结束 UTC 日期 |
+| `GET  /api/v1/finance/bills` / `/bills/{id}` | 已出账单与明细 |
+| `GET  /api/v1/finance/status` | 账面余额与最多可退现金 |
 
 ### 典型协调响应
 

@@ -6,7 +6,8 @@ HTTP 422 so that half-open window semantics stay unambiguous.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -203,3 +204,60 @@ class RenewalIn(BaseModel):
     @classmethod
     def _tz(cls, v: datetime | None) -> datetime | None:
         return None if v is None else _aware(v)
+
+
+# -- finance ----------------------------------------------------------------
+
+
+class FinanceEnableIn(BaseModel):
+    expected_version: int = Field(ge=0)
+    daily_rate: int = Field(gt=0, description="Positive integer charged per road per UTC day")
+
+
+class VoucherIn(BaseModel):
+    """A financial voucher: deposit, subsidy grant, or cash refund.
+
+    Reusing a voucher id with identical content is an idempotent retry; reusing
+    it with different content is rejected.
+    """
+
+    expected_version: int = Field(ge=0)
+    voucher_id: str = Field(min_length=1)
+    kind: Literal["deposit", "subsidy", "refund"]
+    applicant: str = Field(min_length=1)
+    amount: int = Field(gt=0)
+    # subsidy only: covered road segments (empty == any segment)
+    edges: list[str] = Field(default_factory=list)
+    # subsidy only: inclusive UTC day range
+    coverage_start_day: date | None = None
+    coverage_end_day: date | None = None
+
+    @field_validator("edges")
+    @classmethod
+    def _unique_edges(cls, v: list[str]) -> list[str]:
+        if len(v) != len(set(v)):
+            raise ValueError("duplicate subsidy edges are not allowed")
+        return v
+
+    @model_validator(mode="after")
+    def _subsidy_bounds(self) -> "VoucherIn":
+        if self.kind == "subsidy":
+            if self.coverage_start_day is None or self.coverage_end_day is None:
+                raise ValueError(
+                    "subsidy vouchers require coverage_start_day and coverage_end_day"
+                )
+            if self.coverage_end_day < self.coverage_start_day:
+                raise ValueError(
+                    "coverage_end_day must be on or after coverage_start_day"
+                )
+        elif self.coverage_start_day is not None or self.coverage_end_day is not None:
+            raise ValueError("coverage days are only valid on subsidy vouchers")
+        elif self.edges:
+            raise ValueError("edges are only valid on subsidy vouchers")
+        return self
+
+
+class SettlementIn(BaseModel):
+    expected_version: int = Field(ge=0)
+    applicant: str = Field(min_length=1)
+    through_day: date = Field(description="Settle all ended UTC days up to and including this one")

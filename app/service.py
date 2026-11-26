@@ -15,19 +15,44 @@ from typing import Any
 from .engine import (
     CoordinationReport,
     Evaluation,
+    applicant_funds,
+    billable_units,
     blocked_entries,
     coordination_report,
+    coverage_feasible,
+    due_units,
     evaluate_application,
+    fund_remaining,
     interruption_for_closure,
+    min_cash_needed,
+    permit_units,
     plan_itinerary,
     reservation_conflicts,
+    settle_allocations,
+    settled_through,
     travel_blockers,
+    unit_cost,
+    utc_day,
 )
 from .errors import ConflictError, DomainError
-from .models import OPEN_END, Network, Permit, Reservation, Snapshot, Window
+from .models import (
+    CASH,
+    OPEN_END,
+    SUBSIDY,
+    Bill,
+    Fund,
+    Network,
+    Permit,
+    Reservation,
+    Snapshot,
+    Window,
+)
 from .store import (
     CLOSURE_ENDED,
     CLOSURE_STARTED,
+    FINANCE_ENABLED,
+    FIN_BILL_SETTLED,
+    FIN_VOUCHER_POSTED,
     NETWORK_SET,
     NETWORK_RESERVE_CONFIGURED,
     PERMIT_APPROVED,
@@ -232,6 +257,25 @@ class Service:
                 "evaluation": _evaluation_to_dict(ev, conflicts),
                 "reservation_conflicts": _conflicts_to_dict(conflicts),
             }
+
+        # Once finance is enabled, approval must be fully backed: after adding
+        # this permit's units, the applicant's remaining funds must cover every
+        # unsettled unit (existing ones plus this application's).
+        if snap.daily_rate is not None:
+            new_units = due_units(snap, permit.applicant, extra=permit_units(permit))
+            ok, _covered = coverage_feasible(snap, permit.applicant, extra_units=permit_units(permit))
+            if not ok:
+                return {
+                    "version": expected_version,
+                    "permit_id": permit_id,
+                    "approved": False,
+                    "reason": "insufficient_funds",
+                    "unbilled_units": len(new_units),
+                    "unbilled_amount": unit_cost(snap) * len(new_units),
+                    "evaluation": _evaluation_to_dict(ev, conflicts),
+                    "reservation_conflicts": [],
+                }
+
         version = self.store.append(
             PERMIT_APPROVED,
             {"permit_id": permit_id, "note": note},
@@ -546,6 +590,356 @@ class Service:
             "itinerary": _itinerary_to_dict(itinerary),
         }
 
+    # -- finance -----------------------------------------------------------
+
+    def enable_finance(self, payload) -> dict[str, Any]:
+        """One-time: set the per-road daily rate and open the books.
+
+        Every road segment costs the same positive integer amount per UTC day.
+        Permits approved before this version are never charged.
+        """
+        snap = self._head_snapshot_for_write(payload.expected_version)
+        if snap.daily_rate is not None:
+            raise DomainError(
+                "finance is already enabled; the daily rate cannot be changed"
+            )
+        if payload.daily_rate <= 0:
+            raise DomainError("daily_rate must be a positive integer")
+        version = self.store.append(
+            FINANCE_ENABLED,
+            {"daily_rate": payload.daily_rate},
+            payload.expected_version,
+        )
+        return {
+            "version": version,
+            "daily_rate": payload.daily_rate,
+            "enabled_version": version,
+        }
+
+    def post_voucher(self, payload) -> dict[str, Any]:
+        """Post a financial voucher: cash deposit, subsidy grant, or cash refund.
+
+        The same voucher id retried with identical content is a no-op (the
+        existing version is returned and nothing is posted twice). The same id
+        with different content is rejected.
+        """
+        snap = self._head_snapshot_for_write(payload.expected_version)
+        if snap.daily_rate is None:
+            raise DomainError("finance has not been enabled yet")
+
+        existing = snap.vouchers.get(payload.voucher_id)
+        if existing is not None:
+            if _voucher_matches(existing, payload):
+                return {
+                    "version": existing.created_version,
+                    "voucher_id": payload.voucher_id,
+                    "kind": existing.kind,
+                    "amount": existing.amount,
+                    "applicant": existing.applicant,
+                    "fund_id": _fund_id_for_voucher(snap, existing),
+                    "duplicate": True,
+                }
+            raise DomainError(
+                f"voucher {payload.voucher_id} already exists with different content"
+            )
+
+        # Validate applicant first.
+        total = self._applicant_totals(snap, payload.applicant)
+        if payload.kind in ("deposit", "subsidy"):
+            if payload.amount <= 0:
+                raise DomainError("voucher amount must be a positive integer")
+        elif payload.kind == "refund":
+            if payload.amount <= 0:
+                raise DomainError("refund amount must be a positive integer")
+            if payload.amount > total["refundable_cash"]:
+                raise DomainError(
+                    f"refund {payload.amount} exceeds refundable cash "
+                    f"{total['refundable_cash']}"
+                )
+        else:
+            raise DomainError(f"unknown voucher kind {payload.kind}")
+
+        body: dict[str, Any] = {
+            "voucher_id": payload.voucher_id,
+            "kind": payload.kind,
+            "applicant": payload.applicant,
+            "amount": payload.amount,
+            "fund_id": None,
+        }
+        if payload.kind == "subsidy":
+            self._require_network(snap)
+            edges = sorted(set(payload.edges))
+            for edge_id in edges:
+                if edge_id not in snap.network.edges:
+                    raise DomainError(f"subsidy edge {edge_id} is not part of the network")
+            start = payload.coverage_start_day
+            end = payload.coverage_end_day
+            if start is None or end is None:
+                raise DomainError(
+                    "subsidy vouchers require coverage_start_day and coverage_end_day"
+                )
+            if end < start:
+                raise DomainError("subsidy coverage_end_day must be on or after start")
+            body.update(
+                {
+                    "fund_id": "fund_" + uuid.uuid4().hex[:12],
+                    "edges": edges,
+                    "coverage_start_day": start.isoformat(),
+                    "coverage_end_day": end.isoformat(),
+                }
+            )
+        elif payload.kind == "deposit":
+            body["fund_id"] = "fund_" + uuid.uuid4().hex[:12]
+        else:  # refund
+            drawdown = self._plan_refund(snap, payload.applicant, payload.amount)
+            body["drawdown"] = drawdown
+
+        version = self.store.append(FIN_VOUCHER_POSTED, body, payload.expected_version)
+        return {
+            "version": version,
+            "voucher_id": payload.voucher_id,
+            "kind": payload.kind,
+            "amount": payload.amount,
+            "applicant": payload.applicant,
+            "fund_id": body["fund_id"],
+            "duplicate": False,
+        }
+
+    def settle(self, payload) -> dict[str, Any]:
+        """Settle one applicant through ``through_day`` (inclusive).
+
+        Only fully elapsed UTC days can be settled, and the cut-off never goes
+        backwards. The bill records every billed unit and the exact source
+        charge per fund; settled days are frozen.
+        """
+        snap = self._head_snapshot_for_write(payload.expected_version)
+        if snap.daily_rate is None:
+            raise DomainError("finance has not been enabled yet")
+        day = payload.through_day
+        today = utc_day(utcnow())
+        if day >= today:
+            raise DomainError(
+                f"can only settle days that have already ended (through_day < {today.isoformat()})"
+            )
+        prior = self._latest_settled_day(snap, payload.applicant)
+        if prior is not None and day < prior:
+            raise DomainError(
+                f"through_day {day.isoformat()} is before the last settlement {prior.isoformat()}"
+            )
+
+        bill_units = billable_units(snap, payload.applicant, day)
+        if not bill_units:
+            # Nothing to bill; do not create an empty version.
+            return {
+                "version": snap.version,
+                "bill": None,
+                "applicant": payload.applicant,
+                "through_day": day.isoformat(),
+                "created": False,
+            }
+
+        future_units = [
+            u for u in due_units(snap, payload.applicant) if u[2] > day
+        ]
+
+        ok, alloc = settle_allocations(
+            snap, payload.applicant, bill_units, future_units
+        )
+        if not ok:
+            raise DomainError(
+                "settling would leave unbilled charges without full coverage"
+            )
+
+        bill_id = "bill_" + uuid.uuid4().hex[:12]
+        rate = unit_cost(snap)
+        lines = []
+        fund_charges: dict[str, int] = {}
+        for unit in bill_units:
+            permit_id, edge_id, day_of_unit = unit
+            charges = [
+                {"fund_id": fund_id, "amount": amount}
+                for fund_id, amount in alloc[unit]
+            ]
+            lines.append(
+                {
+                    "permit_id": permit_id,
+                    "edge_id": edge_id,
+                    "day": day_of_unit.isoformat(),
+                    "rate": rate,
+                    "charges": charges,
+                }
+            )
+            for fund_id, amount in alloc[unit]:
+                fund_charges[fund_id] = fund_charges.get(fund_id, 0) + amount
+
+        sources = []
+        total_subsidy = 0
+        total_cash = 0
+        for fund_id, amount in sorted(fund_charges.items()):
+            fund = snap.funds[fund_id]
+            kind = fund.kind
+            if kind == SUBSIDY:
+                total_subsidy += amount
+            else:
+                total_cash += amount
+            sources.append(
+                {
+                    "fund_id": fund_id,
+                    "fund_kind": kind,
+                    "amount": amount,
+                    "registered_version": fund.registered_version,
+                }
+            )
+        body = {
+            "bill_id": bill_id,
+            "applicant": payload.applicant,
+            "through_day": day.isoformat(),
+            "rate": rate,
+            "lines": lines,
+            "fund_charges": [
+                {"fund_id": fund_id, "amount": amount}
+                for fund_id, amount in sorted(fund_charges.items())
+            ],
+            "sources": sources,
+            "total_charged": rate * len(bill_units),
+            "total_subsidy": total_subsidy,
+            "total_cash": total_cash,
+        }
+        version = self.store.append(FIN_BILL_SETTLED, body, payload.expected_version)
+        bill = self.store.replay().bills[bill_id]
+        return {
+            "version": version,
+            "bill": _bill_to_dict(bill, snap.funds),
+            "applicant": payload.applicant,
+            "through_day": day.isoformat(),
+            "created": True,
+        }
+
+    # -- finance reads -----------------------------------------------------
+
+    def finance_status(self, applicant: str, at_version: int | None = None) -> dict[str, Any]:
+        snap = self.snapshot(at_version)
+        return self._finance_status(snap, applicant)
+
+    def bills(self, applicant: str, at_version: int | None = None) -> dict[str, Any]:
+        snap = self.snapshot(at_version)
+        items = sorted(
+            (b for b in snap.bills.values() if b.applicant == applicant),
+            key=lambda b: (b.through_day, b.created_version),
+        )
+        return {
+            "version": snap.version,
+            "applicant": applicant,
+            "bills": [_bill_to_dict(b, snap.funds) for b in items],
+        }
+
+    def bill(self, applicant: str, bill_id: str, at_version: int | None = None) -> dict[str, Any]:
+        snap = self.snapshot(at_version)
+        b = snap.bills.get(bill_id)
+        if b is None or b.applicant != applicant:
+            raise DomainError(f"bill {bill_id} not found for applicant {applicant}")
+        return {"version": snap.version, "bill": _bill_to_dict(b, snap.funds)}
+
+    # -- finance internals -------------------------------------------------
+
+    def _fund_charges(self, snap: Snapshot, applicant: str) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for b in snap.bills.values():
+            if b.applicant != applicant:
+                continue
+            for s in b.sources:
+                out[s["fund_id"]] = out.get(s["fund_id"], 0) + int(s["amount"])
+        return out
+
+    def _refunds(self, snap: Snapshot, applicant: str) -> int:
+        total = 0
+        for v in snap.vouchers.values():
+            if v.applicant == applicant and v.kind == "refund":
+                total += v.amount
+        return total
+
+    def _applicant_totals(self, snap: Snapshot, applicant: str) -> dict[str, Any]:
+        funds = applicant_funds(snap, applicant)
+        charges = self._fund_charges(snap, applicant)
+        cash_total = sum(f.amount for f in funds if f.kind == CASH)
+        subsidy_total = sum(f.amount for f in funds if f.kind == SUBSIDY)
+        cash_charged = sum(
+            charges.get(f.fund_id, 0) for f in funds if f.kind == CASH
+        )
+        refunded = self._refunds(snap, applicant)
+        cash_remaining = cash_total - cash_charged - refunded
+        due = due_units(snap, applicant)
+        # Minimum cash the unbilled units genuinely need (subsidy cannot take
+        # over more of them). Refundable cash is everything above that floor.
+        # If the pool cannot cover the due units at all, nothing is refundable.
+        ok, needed_cash = min_cash_needed(snap, applicant, due)
+        refundable = 0 if not ok else max(0, cash_remaining - needed_cash)
+        return {
+            "cash_total": cash_total,
+            "subsidy_total": subsidy_total,
+            "cash_remaining": cash_remaining,
+            "refunded": refunded,
+            "refundable_cash": refundable,
+            "due_units": due,
+        }
+
+    def _plan_refund(self, snap: Snapshot, applicant: str, amount: int) -> list[dict]:
+        """Which cash funds a refund draws down, earliest registered first."""
+        remaining = amount
+        drawdown: list[dict] = []
+        for f in applicant_funds(snap, applicant):
+            if remaining == 0:
+                break
+            if f.kind != CASH:
+                continue
+            take = min(remaining, fund_remaining(f))
+            if take > 0:
+                drawdown.append({"fund_id": f.fund_id, "amount": take})
+                remaining -= take
+        return drawdown
+
+    def _latest_settled_day(self, snap: Snapshot, applicant: str):
+        return settled_through(snap, applicant)
+
+    def _finance_status(self, snap: Snapshot, applicant: str) -> dict[str, Any]:
+        totals = self._applicant_totals(snap, applicant)
+        funds = applicant_funds(snap, applicant)
+        charges = self._fund_charges(snap, applicant)
+        return {
+            "version": snap.version,
+            "applicant": applicant,
+            "finance_enabled": snap.daily_rate is not None,
+            "daily_rate": snap.daily_rate,
+            "funds": [
+                {
+                    "fund_id": f.fund_id,
+                    "kind": f.kind,
+                    "amount": f.amount,
+                    "used": charges.get(f.fund_id, 0),
+                    "remaining": fund_remaining(f),
+                    "registered_version": f.registered_version,
+                    "edges": sorted(f.edges),
+                    "coverage_start_day": None
+                    if f.coverage_start_day is None
+                    else f.coverage_start_day.isoformat(),
+                    "coverage_end_day": None
+                    if f.coverage_end_day is None
+                    else f.coverage_end_day.isoformat(),
+                }
+                for f in funds
+            ],
+            "cash_total": totals["cash_total"],
+            "subsidy_total": totals["subsidy_total"],
+            "cash_remaining": totals["cash_remaining"],
+            "refunded": totals["refunded"],
+            "refundable_cash": totals["refundable_cash"],
+            "unbilled_units": len(totals["due_units"]),
+            "unbilled_amount": unit_cost(snap) * len(totals["due_units"]),
+            "last_settled_day": None
+            if self._latest_settled_day(snap, applicant) is None
+            else self._latest_settled_day(snap, applicant).isoformat(),
+        }
+
     # -- reads -------------------------------------------------------------
 
     def coordination(
@@ -724,3 +1118,60 @@ def _coordination_to_dict(report: CoordinationReport, snap: Snapshot) -> dict[st
         "unavoidable": [rec(r) for r in report.unavoidable],
         "joint_action_required": [rec(r) for r in report.joint],
     }
+
+
+# -- finance serializers ----------------------------------------------------
+
+
+def _bill_to_dict(bill: Bill, funds: dict[str, Fund]) -> dict[str, Any]:
+    return {
+        "bill_id": bill.bill_id,
+        "applicant": bill.applicant,
+        "through_day": bill.through_day.isoformat(),
+        "created_version": bill.created_version,
+        "total_charged": bill.total_charged,
+        "total_subsidy": bill.total_subsidy,
+        "total_cash": bill.total_cash,
+        "lines": [
+            {
+                "permit_id": line.permit_id,
+                "edge_id": line.edge_id,
+                "day": line.day.isoformat(),
+                "rate": line.rate,
+                "charges": list(line.charges),
+            }
+            for line in bill.lines
+        ],
+        "sources": list(bill.sources),
+    }
+
+
+def _voucher_matches(existing, payload) -> bool:
+    if existing.kind != payload.kind:
+        return False
+    if existing.applicant != payload.applicant:
+        return False
+    if existing.amount != payload.amount:
+        return False
+    if existing.kind == "subsidy":
+        want_edges = sorted(set(payload.edges))
+        if list(existing.payload.get("edges", [])) != want_edges:
+            return False
+        if existing.payload.get("coverage_start_day") != (
+            None if payload.coverage_start_day is None else payload.coverage_start_day.isoformat()
+        ):
+            return False
+        if existing.payload.get("coverage_end_day") != (
+            None if payload.coverage_end_day is None else payload.coverage_end_day.isoformat()
+        ):
+            return False
+    return True
+
+
+def _fund_id_for_voucher(snap: Snapshot, voucher) -> str | None:
+    if voucher.kind == "refund":
+        return None
+    for f in snap.funds.values():
+        if f.voucher_id == voucher.voucher_id:
+            return f.fund_id
+    return None

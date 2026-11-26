@@ -12,18 +12,24 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 from .errors import ConflictError
 from .models import (
+    Bill,
+    BillLine,
+    CASH,
     Closure,
+    Fund,
     Network,
     Permit,
     Reservation,
     Snapshot,
+    SUBSIDY,
     TripLeg,
+    Voucher,
     Window,
     Zone,
 )
@@ -54,6 +60,9 @@ CLOSURE_STARTED = "closure_started"
 CLOSURE_ENDED = "closure_ended"
 RESERVATION_CONFIRMED = "reservation_confirmed"
 RESERVATION_RENEWED = "reservation_renewed"
+FINANCE_ENABLED = "finance_enabled"
+FIN_VOUCHER_POSTED = "fin_voucher_posted"
+FIN_BILL_SETTLED = "fin_bill_settled"
 
 
 class EventStore:
@@ -134,6 +143,11 @@ class EventStore:
         permits: dict[str, Permit] = {}
         closures: dict[str, Closure] = {}
         reservations: dict[str, Reservation] = {}
+        daily_rate: int | None = None
+        daily_rate_seq = 0
+        funds: dict[str, Fund] = {}
+        vouchers: dict[str, Voucher] = {}
+        bills: dict[str, Bill] = {}
 
         for row in rows:
             etype = row["event_type"]
@@ -226,12 +240,94 @@ class EventStore:
                 r.stop_node = None
                 r.stop_arrival = None
 
+            elif etype == FINANCE_ENABLED:
+                daily_rate = int(payload["daily_rate"])
+                daily_rate_seq = int(row["version"])
+
+            elif etype == FIN_VOUCHER_POSTED:
+                voucher = Voucher(
+                    voucher_id=payload["voucher_id"],
+                    kind=payload["kind"],
+                    applicant=payload["applicant"],
+                    amount=int(payload["amount"]),
+                    payload=payload,
+                    created_version=row["version"],
+                )
+                vouchers[voucher.voucher_id] = voucher
+                if payload["kind"] in ("deposit", "subsidy"):
+                    kind = CASH if payload["kind"] == "deposit" else SUBSIDY
+                    fund = Fund(
+                        fund_id=payload["fund_id"],
+                        applicant=payload["applicant"],
+                        kind=kind,
+                        amount=int(payload["amount"]),
+                        registered_version=row["version"],
+                        edges=frozenset(payload.get("edges", [])),
+                        coverage_start_day=(
+                            _parse_day(payload["coverage_start_day"])
+                            if payload.get("coverage_start_day")
+                            else None
+                        ),
+                        coverage_end_day=(
+                            _parse_day(payload["coverage_end_day"])
+                            if payload.get("coverage_end_day")
+                            else None
+                        ),
+                        voucher_id=voucher.voucher_id,
+                    )
+                    funds[fund.fund_id] = fund
+                elif payload["kind"] == "refund":
+                    # A refund draws cash back out of specific cash funds; the
+                    # bill charge ledger is never rewritten. Remaining cash is
+                    # derived from amount - charged - refunded.
+                    for item in payload.get("drawdown", []):
+                        fund = funds.get(item["fund_id"])
+                        if fund is not None:
+                            fund.refunded += int(item["amount"])
+
+            elif etype == FIN_BILL_SETTLED:
+                bill = Bill(
+                    bill_id=payload["bill_id"],
+                    applicant=payload["applicant"],
+                    through_day=_parse_day(payload["through_day"]),
+                    created_version=row["version"],
+                    total_charged=int(payload.get("total_charged", 0)),
+                    total_subsidy=int(payload.get("total_subsidy", 0)),
+                    total_cash=int(payload.get("total_cash", 0)),
+                    sources=list(payload.get("sources", [])),
+                )
+                for line in payload.get("lines", []):
+                    bill.lines.append(
+                        BillLine(
+                            permit_id=line["permit_id"],
+                            edge_id=line["edge_id"],
+                            day=_parse_day(line["day"]),
+                            rate=int(line["rate"]),
+                            charges=list(line.get("charges", [])),
+                        )
+                    )
+                    permit = permits.get(line["permit_id"])
+                    if permit is not None:
+                        permit.processed_days.setdefault(line["edge_id"], set()).add(
+                            _parse_day(line["day"])
+                        )
+                for item in payload.get("fund_charges", []):
+                    fund = funds.get(item["fund_id"])
+                    if fund is not None:
+                        fund.charged[bill.bill_id] = int(item["amount"])
+                bills[bill.bill_id] = bill
+
         return Snapshot(
             version=version,
             network=network,
             permits=permits,
             closures=closures,
             reservations=reservations,
+            daily_rate=daily_rate,
+            daily_rate_seq=daily_rate_seq,
+            funds=funds,
+            vouchers=vouchers,
+            bills=bills,
             anchor=anchor,
         )
 
@@ -276,6 +372,10 @@ def _build_network(payload: dict[str, Any]) -> Network:
         reserve_edges=frozenset(transit),
         transit_minutes=transit,
     )
+
+
+def _parse_day(value: str) -> date:
+    return date.fromisoformat(value)
 
 
 def _build_leg(leg: dict[str, Any]) -> TripLeg:

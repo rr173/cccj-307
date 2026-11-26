@@ -8,7 +8,7 @@ to a given version, and every policy decision is a function of a snapshot.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from .timeutil import ensure_aware
 
@@ -91,6 +91,9 @@ class Permit:
     decided_version: int | None = None
     withdrawn_version: int | None = None
     withdrawn_at: datetime | None = None
+    #: edge id -> UTC days already settled (billed) for this permit. Recorded
+    #: on the bill event so replay can never re-bill or retro-change a day.
+    processed_days: dict[str, set[date]] = field(default_factory=dict)
 
     def active_windows(self, at_or_after: datetime | None = None) -> dict[str, list[Window]]:
         """Occupations that have an un-ended portion.
@@ -188,6 +191,14 @@ class Snapshot:
     permits: dict[str, Permit] = field(default_factory=dict)
     closures: dict[str, Closure] = field(default_factory=dict)
     reservations: dict[str, Reservation] = field(default_factory=dict)
+    # -- finance -----------------------------------------------------------
+    #: one-time per-edge daily rate (same positive integer for every road)
+    daily_rate: int | None = None
+    #: array of the version that configured the rate (chronological ties)
+    daily_rate_seq: int = 0
+    funds: dict[str, "Fund"] = field(default_factory=dict)
+    vouchers: dict[str, "Voucher"] = field(default_factory=dict)
+    bills: dict[str, "Bill"] = field(default_factory=dict)
     # effective time of the last event included in this snapshot
     anchor: datetime | None = None
 
@@ -224,3 +235,91 @@ class Snapshot:
                     if clipped is not None:
                         out.setdefault(edge_id, []).append(clipped)
         return out
+
+
+# ---------------------------------------------------------------------------
+# Finance: prepaid guarantee funds, subsidy grants, settlement bills
+# ---------------------------------------------------------------------------
+
+CASH = "cash"
+SUBSIDY = "subsidy"
+
+#: A "unit" is one (permit, road segment, UTC day) triple and costs exactly one
+#: day at the configured rate, no matter how many windows or minutes fall in
+#: that day.
+UNIT_DAYS = 1
+
+
+@dataclass
+class Fund:
+    """A prepaid cash top-up or a purpose-restricted grant of subsidy.
+
+    ``cash`` funds may cover anything. ``subsidy`` funds may only cover a
+    configured subset of road segments (empty set means every road) and a UTC
+    day range inclusive of both ends; they are never refundable.
+    """
+
+    fund_id: str
+    applicant: str
+    kind: str  # cash | subsidy
+    amount: int
+    registered_version: int
+    #: subsidy only: covered edges (empty == any edge)
+    edges: frozenset[str] = frozenset()
+    #: subsidy only: inclusive UTC day bounds
+    coverage_start_day: date | None = None
+    coverage_end_day: date | None = None
+    #: subsidy only: the voucher that granted it
+    voucher_id: str | None = None
+    #: bill id -> amount actually charged to this fund
+    charged: dict[str, int] = field(default_factory=dict)
+    #: total cash drawn back out of this fund by refund vouchers
+    refunded: int = 0
+
+    @property
+    def used(self) -> int:
+        return sum(self.charged.values())
+
+
+@dataclass
+class Voucher:
+    """A financial voucher: deposit, subsidy grant, or cash refund.
+
+    Vouchers are the one and only way money enters or leaves the books. A
+    retried voucher with identical content is a no-op; reusing a voucher
+    number with different content is rejected.
+    """
+
+    voucher_id: str
+    kind: str  # deposit | subsidy | refund
+    applicant: str
+    amount: int
+    payload: dict
+    created_version: int
+
+
+@dataclass
+class BillLine:
+    """One settled billing unit: (permit, road segment, UTC day)."""
+
+    permit_id: str
+    edge_id: str
+    day: date
+    rate: int
+    charges: list[dict] = field(default_factory=list)  # [{fund_id, amount}]
+
+
+@dataclass
+class Bill:
+    """An immutable settlement of one applicant through one UTC day (inclusive)."""
+
+    bill_id: str
+    applicant: str
+    through_day: date
+    created_version: int
+    lines: list[BillLine] = field(default_factory=list)
+    total_charged: int = 0
+    total_subsidy: int = 0
+    total_cash: int = 0
+    #: [{fund_id, fund_kind, amount, registered_version}]
+    sources: list[dict] = field(default_factory=list)

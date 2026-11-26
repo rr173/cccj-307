@@ -8,9 +8,19 @@ from __future__ import annotations
 
 import heapq
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
-from .models import OPEN_END, Network, Reservation, Snapshot, Window
+from .models import (
+    CASH,
+    SUBSIDY,
+    UNIT_DAYS,
+    OPEN_END,
+    Fund,
+    Network,
+    Reservation,
+    Snapshot,
+    Window,
+)
 from .timeutil import ensure_aware, to_iso
 
 
@@ -776,3 +786,415 @@ def leg_to_payload(leg: Leg) -> dict:
         "enter_at": to_iso(leg.enter_at),
         "exit_at": to_iso(leg.exit_at),
     }
+
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# Finance: billing units, coverage and settlement allocation
+# ---------------------------------------------------------------------------
+
+Unit = tuple[str, str, date]  # (permit_id, edge_id, UTC day)
+
+
+def utc_day(dt: datetime) -> date:
+    return ensure_aware(dt).astimezone(timezone.utc).date()
+
+
+def day_start(day: date) -> datetime:
+    return datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+
+
+def day_end(day: date) -> datetime:
+    return day_start(day) + timedelta(days=1)
+
+
+def occupied_days(windows: list[Window]) -> set[date]:
+    """UTC days touched by half-open windows.
+
+    ``[start, end)`` touches each UTC day whose half-open day interval
+    intersects it. A window ending exactly at midnight does not touch the next
+    day, and windows inside the same day collapse to a single day.
+    """
+    days: set[date] = set()
+    for w in windows:
+        if w.end <= w.start:
+            continue
+        first = utc_day(w.start)
+        last = utc_day(w.end - timedelta(microseconds=1))
+        cur = first
+        while cur <= last:
+            days.add(cur)
+            cur += timedelta(days=1)
+    return days
+
+
+def unit_cost(snapshot: Snapshot) -> int:
+    return (snapshot.daily_rate or 0) * UNIT_DAYS
+
+
+def permit_units(permit) -> list[Unit]:
+    """Billable units a permit would generate from its active occupations."""
+    out: list[Unit] = []
+    for edge_id, windows in permit.active_windows().items():
+        for day in sorted(occupied_days(windows)):
+            out.append((permit.permit_id, edge_id, day))
+    return out
+
+
+def settled_through(snapshot: Snapshot, applicant: str) -> date | None:
+    """The latest UTC day already settled for ``applicant`` (the cut-off).
+
+    Settlement is a water-mark: every day at or before it is closed and can
+    never be billed again, so later approvals or withdrawals touching those
+    days cannot change a settled result.
+    """
+    days = [b.through_day for b in snapshot.bills.values() if b.applicant == applicant]
+    return max(days) if days else None
+
+
+def due_units(
+    snapshot: Snapshot,
+    applicant: str | None = None,
+    through_day: date | None = None,
+    extra: list[Unit] | None = None,
+) -> list[Unit]:
+    """Unsettled billable units; ``through_day`` is inclusive.
+
+    A unit is one ``(permit_id, edge_id, UTC day)``. It is billable when the
+    permit was approved at or after finance was enabled, the day is not yet
+    settled, and the permit's active (post-withdrawal) occupation touches that
+    day. ``extra`` adds candidate units (e.g. a permit awaiting approval).
+
+    When an applicant is given, days at or before that applicant's settlement
+    cut-off are excluded entirely: settling closes a day for good.
+    """
+    if snapshot.daily_rate is None:
+        return []
+    rate_seq = snapshot.daily_rate_seq
+    cutoff = settled_through(snapshot, applicant) if applicant is not None else None
+    units: set[Unit] = set()
+
+    def closed(day: date) -> bool:
+        return cutoff is not None and day <= cutoff
+
+    for permit in snapshot.permits.values():
+        # Approved permits bill their full active occupation. Withdrawn permits
+        # keep billing the portion that already happened: ``active_windows``
+        # clips at the withdrawal instant, so future spans drop out while
+        # occurred spans remain chargeable ("already-incurred costs still post").
+        if permit.status not in ("approved", "withdrawn"):
+            continue
+        if permit.decided_version is None or permit.decided_version < rate_seq:
+            continue
+        if applicant is not None and permit.applicant != applicant:
+            continue
+        for unit in permit_units(permit):
+            if through_day is not None and unit[2] > through_day:
+                continue
+            if closed(unit[2]):
+                continue
+            if unit[2] in permit.processed_days.get(unit[1], set()):
+                continue
+            units.add(unit)
+    if extra:
+        for unit in extra:
+            if through_day is not None and unit[2] > through_day:
+                continue
+            if closed(unit[2]):
+                continue
+            permit = snapshot.permits.get(unit[0])
+            if permit is not None:
+                # ``extra`` units are candidate charges (e.g. a permit awaiting
+                # approval); keep the applicant scope consistent with the pool.
+                if applicant is not None and permit.applicant != applicant:
+                    continue
+                if unit[2] in permit.processed_days.get(unit[1], set()):
+                    continue
+            units.add(unit)
+    return sorted(units)
+
+
+def fund_applicable(fund: Fund, edge_id: str, day: date) -> bool:
+    """Whether a fund may pay for a unit; cash covers everything."""
+    if fund.kind == CASH:
+        return True
+    if fund.edges and edge_id not in fund.edges:
+        return False
+    if (
+        fund.coverage_start_day is None
+        or fund.coverage_end_day is None
+        or day < fund.coverage_start_day
+        or day > fund.coverage_end_day
+    ):
+        return False
+    return True
+
+
+def fund_remaining(fund: Fund) -> int:
+    """Spendable amount left: granted minus billed charges minus refunds."""
+    return max(0, fund.amount - fund.used - fund.refunded)
+
+
+def applicant_funds(snapshot: Snapshot, applicant: str) -> list[Fund]:
+    """Funds in registration order (the order subsidy is consumed in)."""
+    return sorted(
+        (f for f in snapshot.funds.values() if f.applicant == applicant),
+        key=lambda f: (f.registered_version, f.fund_id),
+    )
+
+
+class _MinCostFlow:
+    """Successive-shortest-path min-cost flow (SPFA); integer caps and costs.
+
+    Handles negative edge costs; the initial graph is a DAG so there are no
+    negative cycles, and augmenting along shortest paths preserves that.
+    """
+
+    def __init__(self, n: int):
+        self.n = n
+        self.graph: list[list[list[int]]] = [[] for _ in range(n)]
+
+    def add_edge(self, u: int, v: int, cap: int, cost: int) -> int:
+        self.graph[u].append([v, cap, cost, len(self.graph[v])])
+        self.graph[v].append([u, 0, -cost, len(self.graph[u]) - 1])
+        return len(self.graph[u]) - 1
+
+    def send(self, source: int, sink: int) -> tuple[int, int]:
+        from collections import deque
+
+        total_flow = 0
+        total_cost = 0
+        while True:
+            dist: dict[int, int] = {source: 0}
+            in_q = {source: True}
+            prev_node: dict[int, int] = {}
+            prev_edge: dict[int, int] = {}
+            q = deque([source])
+            while q:
+                u = q.popleft()
+                in_q[u] = False
+                du = dist[u]
+                for i, (v, cap, cost, _rev) in enumerate(self.graph[u]):
+                    if cap <= 0:
+                        continue
+                    nd = du + cost
+                    if v not in dist or nd < dist[v]:
+                        dist[v] = nd
+                        prev_node[v] = u
+                        prev_edge[v] = i
+                        if not in_q.get(v):
+                            q.append(v)
+                            in_q[v] = True
+            if sink not in dist:
+                return total_flow, total_cost
+            add = None
+            v = sink
+            while v != source:
+                u = prev_node[v]
+                cap = self.graph[u][prev_edge[v]][1]
+                add = cap if add is None else min(add, cap)
+                v = u
+            assert add is not None and add > 0
+            v = sink
+            while v != source:
+                u = prev_node[v]
+                e = self.graph[u][prev_edge[v]]
+                e[1] -= add
+                self.graph[v][e[3]][1] += add
+                v = u
+            total_flow += add
+            total_cost += add * dist[sink]
+
+
+def _pool_network(
+    snapshot: Snapshot,
+    applicant: str,
+    units: list[Unit],
+    subsidy_cost,
+    cash_cost,
+):
+    """source -> funds -> units -> sink; returns layout handles."""
+    rate = unit_cost(snapshot)
+    funds = applicant_funds(snapshot, applicant)
+    src = 0
+    fund_base = 1
+    unit_base = fund_base + len(funds)
+    sink = unit_base + len(units)
+    net = _MinCostFlow(sink + 1)
+    for i, f in enumerate(funds):
+        rem = fund_remaining(f)
+        if rem > 0:
+            net.add_edge(src, fund_base + i, rem, 0)
+    fund_edges: dict[tuple[int, int], int] = {}
+    for i, f in enumerate(funds):
+        if fund_remaining(f) <= 0:
+            continue
+        cost = subsidy_cost(i) if f.kind == SUBSIDY else cash_cost(i)
+        for j, (_p, edge_id, day) in enumerate(units):
+            if fund_applicable(f, edge_id, day):
+                fund_edges[(i, j)] = net.add_edge(
+                    fund_base + i, unit_base + j, rate, cost
+                )
+    for j in range(len(units)):
+        net.add_edge(unit_base + j, sink, rate, 0)
+    return net, src, sink, fund_edges, funds, fund_base, unit_base
+
+
+def _read_allocations(
+    snapshot: Snapshot,
+    units: list[Unit],
+    net: _MinCostFlow,
+    fund_edges: dict[tuple[int, int], int],
+    funds: list[Fund],
+    fund_base: int,
+    unit_base: int,
+) -> tuple[bool, dict[Unit, list[tuple[str, int]]]]:
+    rate = unit_cost(snapshot)
+    alloc: dict[Unit, list[tuple[str, int]]] = {u: [] for u in units}
+    complete = True
+    for j, unit in enumerate(units):
+        total = 0
+        for i, f in enumerate(funds):
+            key = (i, j)
+            if key not in fund_edges:
+                continue
+            e = net.graph[fund_base + i][fund_edges[key]]
+            used = net.graph[unit_base + j][e[3]][1]
+            if used > 0:
+                alloc[unit].append((f.fund_id, used))
+                total += used
+        if total < rate:
+            complete = False
+    return complete, alloc
+
+
+def coverage_feasible(
+    snapshot: Snapshot,
+    applicant: str,
+    extra_units: list[Unit] | None = None,
+) -> tuple[bool, list[Unit]]:
+    """Whether remaining funds cover every due unit (plus ``extra_units``)."""
+    if snapshot.daily_rate is None:
+        return True, []
+    units = due_units(snapshot, applicant, extra=extra_units)
+    if not units:
+        return True, []
+    net, src, sink, _fe, _funds, _fb, _ub = _pool_network(
+        snapshot, applicant, units, lambda _i: 0, lambda _i: 0
+    )
+    flow, _cost = net.send(src, sink)
+    return flow >= unit_cost(snapshot) * len(units), units
+
+
+def billable_units(
+    snapshot: Snapshot,
+    applicant: str,
+    through_day: date,
+) -> list[Unit]:
+    """Unsettled units for one applicant whose UTC day is <= ``through_day``."""
+    return due_units(snapshot, applicant, through_day=through_day)
+
+
+def min_cash_needed(
+    snapshot: Snapshot,
+    applicant: str,
+    units: list[Unit],
+) -> tuple[bool, int]:
+    """Minimum unrestricted cash needed to cover ``units`` with the pool.
+
+    Min-cost max-flow: subsidy edges cost 0, cash edges cost 1 per money unit,
+    so the minimum full-cover cost equals the cash that cannot be replaced by
+    subsidy. ``(False, 0)`` when the pool cannot cover the units at all.
+    """
+    if snapshot.daily_rate is None or not units:
+        return True, 0
+    net, src, sink, _fe, _funds, _fb, _ub = _pool_network(
+        snapshot, applicant, units, lambda _i: 0, lambda _i: 1
+    )
+    flow, cost = net.send(src, sink)
+    rate = unit_cost(snapshot)
+    if flow < rate * len(units):
+        return False, 0
+    return True, cost
+
+
+def settle_allocations(
+    snapshot: Snapshot,
+    applicant: str,
+    bill_units: list[Unit],
+    future_units: list[Unit],
+) -> tuple[bool, dict[Unit, list[tuple[str, int]]]]:
+    """Assign this bill's units to funds while keeping future units coverable.
+
+    The whole pool (bill + future units) must be fully coverable, so settling
+    never strips the guarantee from unbilled charges. Within that constraint:
+      1. maximise subsidy dollars charged to *this bill*;
+      2. on equal totals, prefer earlier-registered subsidy;
+      3. cash fills only what subsidy cannot.
+
+    Min-cost max-flow: a subsidy edge into a bill unit carries a large negative
+    reward (earlier funds marginally cheaper), every other edge is free. The
+    max-flow requirement enforces future coverage; the reward then pulls as
+    much subsidy as possible onto the bill.
+    """
+    rate = unit_cost(snapshot)
+    if snapshot.daily_rate is None:
+        return True, {u: [] for u in bill_units}
+    all_units = bill_units + future_units
+    if not all_units:
+        return True, {}
+    funds = applicant_funds(snapshot, applicant)
+    n_bill = len(bill_units)
+    src = 0
+    fund_base = 1
+    bill_base = fund_base + len(funds)
+    future_base = bill_base + n_bill
+    sink = future_base + len(future_units)
+    net = _MinCostFlow(sink + 1)
+
+    BIG = 10**9
+    for i, f in enumerate(funds):
+        rem = fund_remaining(f)
+        if rem > 0:
+            net.add_edge(src, fund_base + i, rem, 0)
+
+    bill_edges: dict[tuple[int, int], int] = {}
+    for i, f in enumerate(funds):
+        if fund_remaining(f) <= 0:
+            continue
+        for j, (_p, edge_id, day) in enumerate(bill_units):
+            if not fund_applicable(f, edge_id, day):
+                continue
+            cost = (-BIG + i) if f.kind == SUBSIDY else 0
+            bill_edges[(i, j)] = net.add_edge(fund_base + i, bill_base + j, rate, cost)
+        for k, (_p, edge_id, day) in enumerate(future_units):
+            if fund_applicable(f, edge_id, day):
+                net.add_edge(fund_base + i, future_base + k, rate, 0)
+
+    for j in range(n_bill):
+        net.add_edge(bill_base + j, sink, rate, 0)
+    for k in range(len(future_units)):
+        net.add_edge(future_base + k, sink, rate, 0)
+
+    flow, _cost = net.send(src, sink)
+    if flow < rate * len(all_units):
+        return False, {u: [] for u in bill_units}
+
+    alloc: dict[Unit, list[tuple[str, int]]] = {u: [] for u in bill_units}
+    for j, unit in enumerate(bill_units):
+        total = 0
+        for i, f in enumerate(funds):
+            key = (i, j)
+            if key not in bill_edges:
+                continue
+            e = net.graph[fund_base + i][bill_edges[key]]
+            used = net.graph[bill_base + j][e[3]][1]
+            if used > 0:
+                alloc[unit].append((f.fund_id, used))
+                total += used
+        if total < rate:
+            return False, {u: [] for u in bill_units}
+    return True, alloc

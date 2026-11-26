@@ -14,6 +14,7 @@ from .schemas import (
     ClosureIn,
     DecisionIn,
     EvaluateIn,
+    FinanceEnableIn,
     NetworkIn,
     PermitIn,
     ReopenIn,
@@ -21,6 +22,8 @@ from .schemas import (
     ReservationIn,
     ReservationPlanIn,
     RenewalIn,
+    SettlementIn,
+    VoucherIn,
     WithdrawIn,
 )
 from .service import Service, _reservation_to_dict as _reservation_dict
@@ -64,6 +67,7 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
         return {"status": "ok", "head_version": store.head_version()}
 
     _register_routes(app, store, service)
+    _register_finance_routes(app, service)
     return app
 
 
@@ -274,6 +278,89 @@ def _register_routes(app: FastAPI, store: EventStore, service: Service) -> None:
         return {"events": store.list_event_rows()}
 
 
+def _register_finance_routes(app: FastAPI, service: Service) -> None:
+    """Finance endpoints: enable, vouchers, settlement, and read models."""
+
+    @app.post("/api/v1/finance/enable", status_code=201)
+    def enable_finance(body: FinanceEnableIn):
+        """One-time: set the per-road daily rate. Earlier permits are not billed."""
+        return service.enable_finance(body)
+
+    @app.post("/api/v1/finance/vouchers", status_code=201)
+    def post_voucher(body: VoucherIn, response: Response):
+        """Post a deposit, subsidy grant, or cash refund voucher.
+
+        201 for a new voucher; 200 when an identical voucher is retried.
+        """
+        result = service.post_voucher(body)
+        response.status_code = 200 if result.get("duplicate") else 201
+        return result
+
+    @app.get("/api/v1/finance/vouchers")
+    def list_vouchers(
+        applicant: str | None = Query(None),
+        at_version: int | None = Query(None, ge=0),
+    ):
+        snap = service.snapshot(at_version)
+        return {
+            "version": snap.version,
+            "vouchers": [
+                {
+                    "voucher_id": v.voucher_id,
+                    "kind": v.kind,
+                    "applicant": v.applicant,
+                    "amount": v.amount,
+                    "created_version": v.created_version,
+                    "edges": v.payload.get("edges", []),
+                    "coverage_start_day": v.payload.get("coverage_start_day"),
+                    "coverage_end_day": v.payload.get("coverage_end_day"),
+                    "fund_id": _fund_id_for_voucher(snap, v),
+                }
+                for v in sorted(
+                    snap.vouchers.values(), key=lambda v: v.created_version
+                )
+                if applicant is None or v.applicant == applicant
+            ],
+        }
+
+    @app.post("/api/v1/finance/settlements")
+    def settle(body: SettlementIn, response: Response):
+        """Settle one applicant through an ended UTC day (inclusive)."""
+        result = service.settle(body)
+        response.status_code = 201 if result.get("created") else 200
+        return result
+
+    @app.get("/api/v1/finance/bills")
+    def list_bills(
+        applicant: str = Query(..., min_length=1),
+        at_version: int | None = Query(None, ge=0),
+    ):
+        return service.bills(applicant, at_version)
+
+    @app.get("/api/v1/finance/bills/{bill_id}")
+    def get_bill(
+        bill_id: str,
+        applicant: str = Query(..., min_length=1),
+        at_version: int | None = Query(None, ge=0),
+    ):
+        return service.bill(applicant, bill_id, at_version)
+
+    @app.get("/api/v1/finance/status")
+    def finance_status(
+        applicant: str = Query(..., min_length=1),
+        at_version: int | None = Query(None, ge=0),
+    ):
+        """Balances: funds, remaining cash/subsidy, refundable cash, unbilled."""
+        return service.finance_status(applicant, at_version)
+
+
+def _fund_id_for_voucher(snap, voucher):
+    if voucher.kind == "refund":
+        return None
+    for fund in snap.funds.values():
+        if fund.voucher_id == voucher.voucher_id:
+            return fund.fund_id
+    return None
 # -- serializers ------------------------------------------------------------
 
 

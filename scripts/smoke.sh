@@ -102,4 +102,32 @@ curl -sS -X POST "$BASE/api/v1/reservations/$RID/renew" -H 'Content-Type: applic
   -d "{\"expected_version\":$HEAD,\"requested_at\":\"2026-12-01T13:10:00Z\"}" \
   | get '"confirmed:", d["confirmed"], "| legs:", [l["edge_id"] for l in d["reservation"]["legs"]]'
 
+echo "== 12. enable finance: one flat per-road daily rate =="
+HEAD=$(curl -sS "$BASE/api/v1/versions/head" | get 'd["head_version"]')
+curl -sS -X POST "$BASE/api/v1/finance/enable" -H 'Content-Type: application/json' \
+  -d "{\"expected_version\":$HEAD,\"daily_rate\":100}" \
+  | get '"daily_rate:", d["daily_rate"], "| enabled_version:", d["enabled_version"]'
+
+echo "== 13. deposit cash and grant a subsidy (e2, one past UTC day) =="
+HEAD=$(curl -sS "$BASE/api/v1/versions/head" | get 'd["head_version"]')
+curl -sS -X POST "$BASE/api/v1/finance/vouchers" -H 'Content-Type: application/json' -d "{
+  \"expected_version\":$HEAD,\"voucher_id\":\"dep-1\",\"kind\":\"deposit\",
+  \"applicant\":\"acme\",\"amount\":1000}" | get '"deposit:", d["voucher_id"], d["fund_id"]'
+HEAD=$(curl -sS "$BASE/api/v1/versions/head" | get 'd["head_version"]')
+curl -sS -X POST "$BASE/api/v1/finance/vouchers" -H 'Content-Type: application/json' -d "{
+  \"expected_version\":$HEAD,\"voucher_id\":\"sub-1\",\"kind\":\"subsidy\",
+  \"applicant\":\"acme\",\"amount\":500,\"edges\":[\"e2\"],
+  \"coverage_start_day\":\"2026-11-01\",\"coverage_end_day\":\"2026-11-30\"}" \
+  | get '"subsidy:", d["voucher_id"], d["fund_id"]'
+
+echo "== 14. a retried identical voucher is a no-op (duplicate=true) =="
+HEAD=$(curl -sS "$BASE/api/v1/versions/head" | get 'd["head_version"]')
+curl -sS -X POST "$BASE/api/v1/finance/vouchers" -H 'Content-Type: application/json' -d "{
+  \"expected_version\":$HEAD,\"voucher_id\":\"dep-1\",\"kind\":\"deposit\",
+  \"applicant\":\"acme\",\"amount\":1000}" | get '"duplicate:", d["duplicate"]'
+
+echo "== 15. balance: cash/subsidy remaining and refundable cash =="
+curl -sS "$BASE/api/v1/finance/status?applicant=acme" \
+  | get '"cash:", d["cash_remaining"], "| subsidy:", d["subsidy_total"], "| refundable:", d["refundable_cash"]'
+
 echo "smoke OK"
