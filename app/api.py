@@ -6,7 +6,7 @@ import os
 from datetime import datetime
 from typing import Any
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Response
 from fastapi.responses import JSONResponse
 
 from .errors import ConflictError, DomainError
@@ -17,9 +17,13 @@ from .schemas import (
     NetworkIn,
     PermitIn,
     ReopenIn,
+    ReservationConfigIn,
+    ReservationIn,
+    ReservationPlanIn,
+    RenewalIn,
     WithdrawIn,
 )
-from .service import Service
+from .service import Service, _reservation_to_dict as _reservation_dict
 from .store import EventStore
 from .timeutil import parse_iso, to_iso
 
@@ -73,6 +77,11 @@ def _register_routes(app: FastAPI, store: EventStore, service: Service) -> None:
     ):
         return service.set_network(body, expected_version)
 
+    @app.post("/api/v1/network/reservations", status_code=201)
+    def configure_reservations(body: ReservationConfigIn):
+        """One-time: mark reservable directed edges and their travel minutes."""
+        return service.configure_reservations(body)
+
     @app.get("/api/v1/network")
     def get_network(at_version: int | None = Query(None, ge=0)):
         snap = service.snapshot(at_version)
@@ -95,6 +104,11 @@ def _register_routes(app: FastAPI, store: EventStore, service: Service) -> None:
                     }
                     for z in sorted(net.zones.values(), key=lambda z: z.zone_id)
                 ],
+                "reserve_edges": [
+                    {"edge_id": eid, "minutes": net.transit_minutes[eid]}
+                    for eid in sorted(net.reserve_edges)
+                ],
+                "reservable": net.reservable,
             },
         }
 
@@ -131,11 +145,15 @@ def _register_routes(app: FastAPI, store: EventStore, service: Service) -> None:
 
     @app.post("/api/v1/permits/{permit_id}/approve")
     def approve_permit(permit_id: str, body: DecisionIn):
-        return service.approve_permit(permit_id, body.expected_version, body.note)
+        return service.approve_permit(
+            permit_id, body.expected_version, body.note, body.processed_at
+        )
 
     @app.post("/api/v1/permits/{permit_id}/reject")
     def reject_permit(permit_id: str, body: DecisionIn):
-        return service.reject_permit(permit_id, body.expected_version, body.note)
+        return service.reject_permit(
+            permit_id, body.expected_version, body.note, body.processed_at
+        )
 
     @app.post("/api/v1/permits/{permit_id}/withdraw")
     def withdraw_permit(permit_id: str, body: WithdrawIn):
@@ -168,10 +186,64 @@ def _register_routes(app: FastAPI, store: EventStore, service: Service) -> None:
                     "status": "open" if c.end is None else "ended",
                     "created_version": c.created_version,
                     "ended_version": c.ended_version,
+                    "interrupted_reservations": [
+                        {
+                            "reservation_id": item["reservation_id"],
+                            "stop_node": item["stop_node"],
+                            "stop_arrival": item["stop_arrival"],
+                        }
+                        for item in c.interruptions
+                    ],
                 }
                 for c in sorted(snap.closures.values(), key=lambda c: c.created_version)
             ],
         }
+
+    # -- rescue-vehicle reservations ----------------------------------------
+
+    @app.post("/api/v1/reservations/plan")
+    def plan_reservation(body: ReservationPlanIn):
+        """Dry run: earliest feasible itinerary, nothing is reserved."""
+        return service.plan_reservation(body)
+
+    @app.post("/api/v1/reservations")
+    def create_reservation(body: ReservationIn, response: Response):
+        """Book the earliest feasible itinerary. No feasible trip => no occupancy.
+
+        201 when a reservation is recorded; 200 when no journey works (nothing
+        is written and the head version is returned unchanged).
+        """
+        result = service.create_reservation(body)
+        response.status_code = 201 if result["confirmed"] else 200
+        return result
+
+    @app.get("/api/v1/reservations")
+    def list_reservations(at_version: int | None = Query(None, ge=0)):
+        snap = service.snapshot(at_version)
+        return {
+            "version": snap.version,
+            "reservations": [
+                _reservation_dict(r)
+                for r in sorted(snap.reservations.values(), key=lambda r: r.created_version)
+            ],
+        }
+
+    @app.get("/api/v1/reservations/{reservation_id}")
+    def get_reservation(reservation_id: str, at_version: int | None = Query(None, ge=0)):
+        snap = service.snapshot(at_version)
+        if reservation_id not in snap.reservations:
+            raise DomainError(f"reservation {reservation_id} not found")
+        return {"version": snap.version, "reservation": _reservation_dict(snap.reservations[reservation_id])}
+
+    @app.post("/api/v1/reservations/{reservation_id}/renew")
+    def renew_reservation(reservation_id: str, body: RenewalIn, response: Response):
+        """Re-book an interrupted itinerary from its stop node.
+
+        201 on success; 200 when no journey works (the interruption is kept).
+        """
+        result = service.renew_reservation(reservation_id, body)
+        response.status_code = 201 if result["confirmed"] else 200
+        return result
 
     # -- coordination and status --------------------------------------------
 

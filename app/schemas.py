@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def _aware(dt: datetime) -> datetime:
@@ -23,6 +23,11 @@ class EdgeIn(BaseModel):
     to_node: str = Field(min_length=1)
 
 
+class ReserveEdgeIn(BaseModel):
+    edge_id: str = Field(min_length=1)
+    minutes: int = Field(gt=0, description="Whole-minute traversal time (positive integer)")
+
+
 class ZoneIn(BaseModel):
     zone_id: str = Field(min_length=1)
     entries: list[str] = Field(min_length=1)
@@ -33,6 +38,9 @@ class NetworkIn(BaseModel):
     nodes: list[str] = Field(default_factory=list)
     edges: list[EdgeIn]
     zones: list[ZoneIn]
+    # Optional one-time rescue-reservation configuration. Once present the
+    # network becomes immutable.
+    reserve_edges: list[ReserveEdgeIn] = Field(default_factory=list)
 
     @field_validator("nodes")
     @classmethod
@@ -55,6 +63,14 @@ class NetworkIn(BaseModel):
         ids = [z.zone_id for z in v]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate zone ids are not allowed")
+        return v
+
+    @field_validator("reserve_edges")
+    @classmethod
+    def _unique_reserve(cls, v: list["ReserveEdgeIn"]) -> list["ReserveEdgeIn"]:
+        ids = [e.edge_id for e in v]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate reserve edge ids are not allowed")
         return v
 
 
@@ -82,6 +98,14 @@ class PermitIn(BaseModel):
 class DecisionIn(BaseModel):
     expected_version: int = Field(ge=0)
     note: str = ""
+    # Instant at which the decision is processed; defaults to the server clock.
+    # Reservations whose last leg already exited by then no longer block.
+    processed_at: datetime | None = None
+
+    @field_validator("processed_at")
+    @classmethod
+    def _tz(cls, v: datetime | None) -> datetime | None:
+        return None if v is None else _aware(v)
 
 
 class WithdrawIn(BaseModel):
@@ -99,8 +123,11 @@ class ClosureIn(BaseModel):
     reason: str = ""
     expected_version: int = Field(ge=0)
     effective_at: datetime | None = None
+    # Filing instant ("办理封路时"); default is the server clock. It decides
+    # which reservation legs count as already entered.
+    processed_at: datetime | None = None
 
-    @field_validator("effective_at")
+    @field_validator("effective_at", "processed_at")
     @classmethod
     def _tz(cls, v: datetime | None) -> datetime | None:
         return None if v is None else _aware(v)
@@ -119,3 +146,60 @@ class ReopenIn(BaseModel):
 class EvaluateIn(BaseModel):
     occupations: list[OccupationIn] = Field(min_length=1)
     at_version: int | None = Field(default=None, ge=0)
+    # Decision instant for reservation-overlap checks; defaults to server clock.
+    processed_at: datetime | None = None
+
+    @field_validator("processed_at")
+    @classmethod
+    def _tz(cls, v: datetime | None) -> datetime | None:
+        return None if v is None else _aware(v)
+
+
+class ReservationConfigIn(BaseModel):
+    expected_version: int = Field(ge=0)
+    reserve_edges: list[ReserveEdgeIn] = Field(min_length=1)
+
+
+class ReservationPlanIn(BaseModel):
+    """Dry-run request; no version guard because nothing is written."""
+
+    vehicle_id: str = Field(default="", description="Only used to ignore own trips")
+    origin: str = Field(min_length=1)
+    destination: str = Field(min_length=1)
+    earliest_departure: datetime
+    latest_arrival: datetime
+    requested_at: datetime | None = None
+    at_version: int | None = Field(default=None, ge=0)
+
+    @field_validator("earliest_departure", "latest_arrival", "requested_at")
+    @classmethod
+    def _tz(cls, v: datetime | None) -> datetime | None:
+        return None if v is None else _aware(v)
+
+    @field_validator("destination")
+    @classmethod
+    def _distinct(cls, v: str, info) -> str:
+        if info.data.get("origin") == v:
+            raise ValueError("destination must differ from origin")
+        return v
+
+    @model_validator(mode="after")
+    def _time_order(self) -> "ReservationPlanIn":
+        if self.latest_arrival <= self.earliest_departure:
+            raise ValueError("latest_arrival must be after earliest_departure")
+        return self
+
+
+class ReservationIn(ReservationPlanIn):
+    expected_version: int = Field(ge=0)
+
+
+class RenewalIn(BaseModel):
+    expected_version: int = Field(ge=0)
+    # Processing instant; the renewed trip may not set off before it.
+    requested_at: datetime | None = None
+
+    @field_validator("requested_at")
+    @classmethod
+    def _tz(cls, v: datetime | None) -> datetime | None:
+        return None if v is None else _aware(v)

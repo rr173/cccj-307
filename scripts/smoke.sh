@@ -53,4 +53,53 @@ echo "== 6. a write based on a stale version is rejected with HTTP 409 =="
 curl -sS -o /dev/null -w 'stale withdraw status: %{http_code}\n' -X POST "$BASE/api/v1/permits/$PID/withdraw" \
   -H 'Content-Type: application/json' -d '{"expected_version":0}'
 
+
+echo "== 7. configure reservable edges once (network becomes frozen) =="
+HEAD=$(curl -sS "$BASE/api/v1/versions/head" | get 'd["head_version"]')
+curl -sS -X POST "$BASE/api/v1/network/reservations" -H 'Content-Type: application/json' -d "{
+  \"expected_version\": $HEAD,
+  \"reserve_edges\": [
+    {\"edge_id\":\"e1\",\"minutes\":5},{\"edge_id\":\"e2\",\"minutes\":10},
+    {\"edge_id\":\"e3\",\"minutes\":2},{\"edge_id\":\"e4\",\"minutes\":2}]}" \
+  | get '"reservable edges:", [e["edge_id"] for e in d["reserve_edges"]]'
+
+echo "== 8. dry-run the earliest rescue itinerary n1->n3 (shortcut e1+e3+e4) =="
+curl -sS -X POST "$BASE/api/v1/reservations/plan" -H 'Content-Type: application/json' -d '{
+  "origin":"n1","destination":"n3",
+  "earliest_departure":"2026-12-01T13:00:00Z","latest_arrival":"2026-12-01T14:00:00Z",
+  "requested_at":"2026-12-01T12:00:00Z"}' \
+  | get '"legs:", [l["edge_id"] for l in d["legs"]], "| arrival:", d["arrival_at"]'
+
+echo "== 9. book it; a construction approval overlapping it is refused =="
+RID=$(curl -sS -X POST "$BASE/api/v1/reservations" -H 'Content-Type: application/json' -d '{
+  "expected_version":'"$(curl -sS "$BASE/api/v1/versions/head" | get 'd["head_version"]')"',
+  "vehicle_id":"medic-1","origin":"n1","destination":"n3",
+  "earliest_departure":"2026-12-01T13:00:00Z","latest_arrival":"2026-12-01T14:00:00Z",
+  "requested_at":"2026-12-01T12:00:00Z"}' | get 'd["reservation"]["reservation_id"]')
+PID2=$(curl -sS -X POST "$BASE/api/v1/permits" -H 'Content-Type: application/json' -d '{
+  "applicant":"acme","occupations":[{"edge_id":"e3","windows":[
+  {"start":"2026-12-01T13:05:00Z","end":"2026-12-01T13:06:00Z"}]}]}' | get 'd["permit_id"]')
+HEAD=$(curl -sS "$BASE/api/v1/versions/head" | get 'd["head_version"]')
+curl -sS -X POST "$BASE/api/v1/permits/$PID2/approve" -H 'Content-Type: application/json' \
+  -d "{\"expected_version\":$HEAD,\"processed_at\":\"2026-12-01T12:30:00Z\"}" \
+  | get '"approved:", d["approved"], "| conflict edge:", d["reservation_conflicts"][0]["edge_id"]'
+
+echo "== 10. close e4 during the trip -> the last leg is released, stop node reported =="
+HEAD=$(curl -sS "$BASE/api/v1/versions/head" | get 'd["head_version"]')
+CID=$(curl -sS -X POST "$BASE/api/v1/closures" -H 'Content-Type: application/json' -d "{
+  \"edge_id\":\"e4\",\"expected_version\":$HEAD,
+  \"effective_at\":\"2026-12-01T13:08:00Z\",\"processed_at\":\"2026-12-01T13:06:00Z\"}" \
+  | get 'd["closure_id"]')
+curl -sS "$BASE/api/v1/reservations/$RID" \
+  | get '"status:", d["reservation"]["status"], "| stop:", d["reservation"]["stop_node"], "| at:", d["reservation"]["stop_arrival"]'
+
+echo "== 11. reopen at 13:10 and renew from the stop node =="
+HEAD=$(curl -sS "$BASE/api/v1/versions/head" | get 'd["head_version"]')
+curl -sS -X POST "$BASE/api/v1/closures/$CID/reopen" -H 'Content-Type: application/json' \
+  -d "{\"expected_version\":$HEAD,\"effective_at\":\"2026-12-01T13:10:00Z\"}" >/dev/null
+HEAD=$(curl -sS "$BASE/api/v1/versions/head" | get 'd["head_version"]')
+curl -sS -X POST "$BASE/api/v1/reservations/$RID/renew" -H 'Content-Type: application/json' \
+  -d "{\"expected_version\":$HEAD,\"requested_at\":\"2026-12-01T13:10:00Z\"}" \
+  | get '"confirmed:", d["confirmed"], "| legs:", [l["edge_id"] for l in d["reservation"]["legs"]]'
+
 echo "smoke OK"

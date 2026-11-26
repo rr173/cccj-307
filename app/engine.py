@@ -1,4 +1,4 @@
-"""Policy engine: reachability, application evaluation and coordination.
+"""Policy engine: reachability, application evaluation, coordination and trips.
 
 Everything here is a pure function over a :class:`~app.models.Snapshot`,
 so the same code computes the current view and any historical version.
@@ -6,11 +6,12 @@ so the same code computes the current view and any historical version.
 
 from __future__ import annotations
 
+import heapq
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from .models import Network, Snapshot, Window
-from .timeutil import ensure_aware
+from .models import OPEN_END, Network, Reservation, Snapshot, Window
+from .timeutil import ensure_aware, to_iso
 
 
 @dataclass(frozen=True)
@@ -472,3 +473,306 @@ def coordination_report(snapshot: Snapshot, anchor: datetime) -> CoordinationRep
         unavoidable=merge_records(unavoidable),
         joint=merge_records(joint),
     )
+
+
+# ---------------------------------------------------------------------------
+# Rescue-vehicle travel reservations
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Leg:
+    edge_id: str
+    from_node: str
+    to_node: str
+    enter_at: datetime
+    exit_at: datetime
+
+    @property
+    def window(self) -> Window:
+        return Window(self.enter_at, self.exit_at)
+
+
+@dataclass
+class Itinerary:
+    feasible: bool
+    origin: str
+    destination: str
+    not_before: datetime
+    latest_arrival: datetime
+    legs: list[Leg] = field(default_factory=list)
+    reason: str | None = None
+
+    @property
+    def departure_at(self) -> datetime | None:
+        return self.legs[0].enter_at if self.legs else None
+
+    @property
+    def arrival_at(self) -> datetime | None:
+        return self.legs[-1].exit_at if self.legs else None
+
+
+@dataclass(frozen=True)
+class ReservationConflict:
+    reservation_id: str
+    vehicle_id: str
+    edge_id: str
+    start: datetime
+    end: datetime
+
+
+def ceil_minute(dt: datetime) -> datetime:
+    """Round ``dt`` up to the next whole minute (seconds zeroed)."""
+    dt = ensure_aware(dt)
+    if dt.second or dt.microsecond:
+        return dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    return dt
+
+
+def _merge_windows(windows: list[Window]) -> list[Window]:
+    if not windows:
+        return []
+    ordered = sorted(windows, key=lambda w: (w.start, w.end))
+    merged = [ordered[0]]
+    for w in ordered[1:]:
+        cur = merged[-1]
+        if w.start <= cur.end:
+            if w.end > cur.end:
+                merged[-1] = Window(cur.start, w.end)
+        else:
+            merged.append(w)
+    return merged
+
+
+def earliest_free_entry(
+    ready: datetime, duration: timedelta, blocked: list[Window]
+) -> datetime | None:
+    """Earliest whole-minute entry ``t >= ready`` with ``[t, t+duration)`` free."""
+    t = ceil_minute(ready)
+    for w in _merge_windows(blocked):
+        if w.end <= t:
+            continue
+        if w.start >= t + duration:
+            break
+        # half-open overlap: w.start < t+duration and t < w.end
+        t = ceil_minute(w.end)
+    return t
+
+
+def travel_blockers(
+    snapshot: Snapshot, exclude_vehicle: str | None = None
+) -> dict[str, list[Window]]:
+    """Everything a new rescue trip must avoid on each edge."""
+    out: dict[str, list[Window]] = {}
+
+    for edge_id, windows in snapshot.permit_windows(OPEN_END).items():
+        out.setdefault(edge_id, []).extend(windows)
+
+    for closure in snapshot.closures.values():
+        end = closure.end if closure.end is not None else OPEN_END
+        if closure.start < end:
+            out.setdefault(closure.edge_id, []).append(Window(closure.start, end))
+
+    for reservation in snapshot.reservations.values():
+        if exclude_vehicle is not None and reservation.vehicle_id == exclude_vehicle:
+            continue
+        for leg in reservation.legs:
+            out.setdefault(leg.edge_id, []).append(leg.window)
+    return out
+
+
+def plan_itinerary(
+    network: Network,
+    origin: str,
+    destination: str,
+    not_before: datetime,
+    latest_arrival: datetime,
+    blocked_by_edge: dict[str, list[Window]],
+) -> Itinerary:
+    """Earliest-arrival itinerary over reservable edges.
+
+    Time-dependent Dijkstra: waiting at nodes is free, every leg enters on a
+    whole minute and occupies ``[enter, exit)`` with no overlap against the
+    caller-supplied blockers. Because waiting is allowed, the earliest arrival
+    at a node dominates every later one, so one label per node suffices.
+    """
+    not_before = ceil_minute(not_before)
+    latest_arrival = ensure_aware(latest_arrival)
+    result = Itinerary(
+        feasible=False,
+        origin=origin,
+        destination=destination,
+        not_before=not_before,
+        latest_arrival=latest_arrival,
+    )
+    if origin not in network.nodes or destination not in network.nodes:
+        result.reason = "origin or destination is not part of the network"
+        return result
+    if origin == destination:
+        result.reason = "origin and destination must differ"
+        return result
+    if not network.reservable:
+        result.reason = "network has no reservation travel times configured"
+        return result
+    if not_before > latest_arrival:
+        result.reason = "no feasible itinerary within the requested time limit"
+        return result
+
+    outgoing: dict[str, list[str]] = {}
+    for edge_id in sorted(network.reserve_edges):
+        u, _v = network.edges[edge_id]
+        outgoing.setdefault(u, []).append(edge_id)
+
+    best: dict[str, datetime] = {origin: not_before}
+    prev: dict[str, tuple[str, str, datetime]] = {}
+    finalized: set[str] = set()
+    heap: list[tuple[datetime, int, str]] = [(not_before, 0, origin)]
+    counter = 1
+
+    while heap:
+        arrival, _seq, node = heapq.heappop(heap)
+        if node in finalized:
+            continue
+        finalized.add(node)
+        if node == destination:
+            break
+        for edge_id in outgoing.get(node, []):
+            v = network.edges[edge_id][1]
+            if v in finalized:
+                continue
+            duration = network.travel_time(edge_id)
+            if duration is None:
+                continue
+            entry = earliest_free_entry(arrival, duration, blocked_by_edge.get(edge_id, []))
+            assert entry is not None
+            exit_at = entry + duration
+            if exit_at > latest_arrival:
+                continue
+            if v not in best or exit_at < best[v]:
+                best[v] = exit_at
+                prev[v] = (node, edge_id, entry)
+                heapq.heappush(heap, (exit_at, counter, v))
+                counter += 1
+
+    if destination not in best or destination not in prev:
+        result.reason = "no feasible itinerary within the requested time limit"
+        return result
+
+    legs: list[Leg] = []
+    node = destination
+    while node != origin:
+        from_node, edge_id, enter_at = prev[node]
+        duration = network.travel_time(edge_id)
+        assert duration is not None
+        u, v = network.edges[edge_id]
+        legs.append(Leg(edge_id, u, v, enter_at, enter_at + duration))
+        node = from_node
+    legs.reverse()
+    result.feasible = True
+    result.legs = legs
+    return result
+
+
+def reservation_conflicts(
+    snapshot: Snapshot,
+    candidate_occupations: dict[str, list[Window]],
+    processed_at: datetime,
+) -> list[ReservationConflict]:
+    """Overlaps between a new construction application and live trips.
+
+    A reservation leg counts while the vehicle has not finished it yet
+    (``exit_at > processed_at``). Released legs no longer exist on the
+    reservation, so an interrupted trip only exposes the part still driven.
+    """
+    processed_at = ensure_aware(processed_at)
+    raw: list[ReservationConflict] = []
+    for reservation in snapshot.reservations.values():
+        for leg in reservation.legs:
+            if leg.exit_at <= processed_at:
+                continue
+            for window in candidate_occupations.get(leg.edge_id, []):
+                start = max(window.start, leg.enter_at)
+                end = min(window.end, leg.exit_at)
+                if start < end:
+                    raw.append(
+                        ReservationConflict(
+                            reservation_id=reservation.reservation_id,
+                            vehicle_id=reservation.vehicle_id,
+                            edge_id=leg.edge_id,
+                            start=start,
+                            end=end,
+                        )
+                    )
+    raw.sort(key=lambda c: (c.reservation_id, c.edge_id, c.start, c.end))
+    merged: list[ReservationConflict] = []
+    for conflict in raw:
+        if (
+            merged
+            and merged[-1].reservation_id == conflict.reservation_id
+            and merged[-1].edge_id == conflict.edge_id
+            and conflict.start <= merged[-1].end
+        ):
+            last = merged[-1]
+            merged[-1] = ReservationConflict(
+                last.reservation_id, last.vehicle_id, last.edge_id,
+                last.start, max(last.end, conflict.end),
+            )
+        else:
+            merged.append(conflict)
+    return merged
+
+
+def interruption_for_closure(
+    reservation: Reservation,
+    edge_id: str,
+    closure_window: Window,
+    processed_at: datetime,
+) -> dict | None:
+    """Compute which legs an emergency closure releases for one trip.
+
+    Legs already entered at ``processed_at`` are kept. For the remaining legs,
+    the first one that lies on the closed edge and intersects the closure's
+    time window is cut, together with every later leg. The stop node is the
+    head of the last kept leg, or the trip origin when even the first leg is
+    cut (the vehicle can set off from the origin again).
+    """
+    if reservation.status != "confirmed":
+        return None
+    kept: list[Leg] = []
+    cut_at = None
+    for index, leg in enumerate(reservation.legs):
+        if leg.enter_at <= processed_at:
+            kept.append(leg)
+            continue
+        if leg.edge_id == edge_id and leg.window.overlaps(closure_window):
+            cut_at = index
+            break
+        kept.append(leg)
+    if cut_at is None:
+        return None
+    released = reservation.legs[cut_at:]
+    if kept:
+        stop_node = kept[-1].to_node
+        stop_arrival = kept[-1].exit_at
+    else:
+        stop_node = reservation.origin
+        stop_arrival = processed_at
+    return {
+        "reservation_id": reservation.reservation_id,
+        "vehicle_id": reservation.vehicle_id,
+        "destination": reservation.destination,
+        "kept_legs": [leg_to_payload(leg) for leg in kept],
+        "released_legs": [leg_to_payload(leg) for leg in released],
+        "stop_node": stop_node,
+        "stop_arrival": stop_arrival,
+    }
+
+
+def leg_to_payload(leg: Leg) -> dict:
+    return {
+        "edge_id": leg.edge_id,
+        "from_node": leg.from_node,
+        "to_node": leg.to_node,
+        "enter_at": to_iso(leg.enter_at),
+        "exit_at": to_iso(leg.exit_at),
+    }

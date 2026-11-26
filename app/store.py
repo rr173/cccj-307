@@ -17,7 +17,16 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ConflictError
-from .models import Closure, Network, Permit, Snapshot, Window, Zone
+from .models import (
+    Closure,
+    Network,
+    Permit,
+    Reservation,
+    Snapshot,
+    TripLeg,
+    Window,
+    Zone,
+)
 from .timeutil import parse_iso, to_iso, utcnow
 
 SCHEMA = """
@@ -36,12 +45,15 @@ CREATE TABLE IF NOT EXISTS events (
 
 # Event types ---------------------------------------------------------------
 NETWORK_SET = "network_set"
+NETWORK_RESERVE_CONFIGURED = "network_reserve_configured"
 PERMIT_SUBMITTED = "permit_submitted"
 PERMIT_APPROVED = "permit_approved"
 PERMIT_REJECTED = "permit_rejected"
 PERMIT_WITHDRAWN = "permit_withdrawn"
 CLOSURE_STARTED = "closure_started"
 CLOSURE_ENDED = "closure_ended"
+RESERVATION_CONFIRMED = "reservation_confirmed"
+RESERVATION_RENEWED = "reservation_renewed"
 
 
 class EventStore:
@@ -121,6 +133,7 @@ class EventStore:
         network: Network | None = None
         permits: dict[str, Permit] = {}
         closures: dict[str, Closure] = {}
+        reservations: dict[str, Reservation] = {}
 
         for row in rows:
             etype = row["event_type"]
@@ -129,6 +142,17 @@ class EventStore:
 
             if etype == NETWORK_SET:
                 network = _build_network(payload)
+
+            elif etype == NETWORK_RESERVE_CONFIGURED:
+                assert network is not None
+                transit = {item["edge_id"]: int(item["minutes"]) for item in payload["reserve_edges"]}
+                network = Network(
+                    nodes=network.nodes,
+                    edges=network.edges,
+                    zones=network.zones,
+                    reserve_edges=frozenset(transit),
+                    transit_minutes=transit,
+                )
 
             elif etype == PERMIT_SUBMITTED:
                 permits[payload["permit_id"]] = Permit(
@@ -159,25 +183,55 @@ class EventStore:
                 p.withdrawn_at = effective_at
 
             elif etype == CLOSURE_STARTED:
-                closures[payload["closure_id"]] = Closure(
+                closure = Closure(
                     closure_id=payload["closure_id"],
                     edge_id=payload["edge_id"],
                     reason=payload.get("reason", ""),
                     start=effective_at,
                     end=None,
                     created_version=row["version"],
+                    released_legs=payload.get("released_legs", []),
+                    interruptions=payload.get("interruptions", []),
                 )
+                closures[closure.closure_id] = closure
+                # The closure event atomically carries every itinerary it cut:
+                # kept legs stay, released legs vanish, the vehicle is pinned
+                # at the stop node with its ready time.
+                for item in payload.get("interruptions", []):
+                    r = reservations[item["reservation_id"]]
+                    r.status = "interrupted"
+                    r.interrupted_version = row["version"]
+                    r.interrupted_at = effective_at
+                    r.stop_node = item["stop_node"]
+                    r.stop_arrival = parse_iso(item["stop_arrival"])
+                    r.legs = [_build_leg(leg) for leg in item["kept_legs"]]
+                    r.released_legs = [_build_leg(leg) for leg in item.get("released_legs", [])]
 
             elif etype == CLOSURE_ENDED:
                 c = closures[payload["closure_id"]]
                 c.end = effective_at
                 c.ended_version = row["version"]
 
+            elif etype == RESERVATION_CONFIRMED:
+                reservations[payload["reservation_id"]] = _build_reservation(payload, row["version"])
+
+            elif etype == RESERVATION_RENEWED:
+                r = reservations[payload["reservation_id"]]
+                r.legs = [_build_leg(leg) for leg in payload["legs"]]
+                r.effective_from = parse_iso(payload["effective_from"])
+                r.status = "confirmed"
+                r.confirmed_version = row["version"]
+                r.interrupted_version = None
+                r.interrupted_at = None
+                r.stop_node = None
+                r.stop_arrival = None
+
         return Snapshot(
             version=version,
             network=network,
             permits=permits,
             closures=closures,
+            reservations=reservations,
             anchor=anchor,
         )
 
@@ -210,4 +264,41 @@ def _build_network(payload: dict[str, Any]) -> Network:
             entries=frozenset(z["entries"]),
             exits=frozenset(z["exits"]),
         )
-    return Network(nodes=frozenset(nodes), edges=edges, zones=zones)
+
+    transit: dict[str, int] = {}
+    for item in payload.get("reserve_edges", []):
+        transit[item["edge_id"]] = int(item["minutes"])
+
+    return Network(
+        nodes=frozenset(nodes),
+        edges=edges,
+        zones=zones,
+        reserve_edges=frozenset(transit),
+        transit_minutes=transit,
+    )
+
+
+def _build_leg(leg: dict[str, Any]) -> TripLeg:
+    return TripLeg(
+        edge_id=leg["edge_id"],
+        from_node=leg["from_node"],
+        to_node=leg["to_node"],
+        enter_at=parse_iso(leg["enter_at"]),
+        exit_at=parse_iso(leg["exit_at"]),
+    )
+
+
+def _build_reservation(payload: dict[str, Any], version: int) -> Reservation:
+    return Reservation(
+        reservation_id=payload["reservation_id"],
+        vehicle_id=payload["vehicle_id"],
+        origin=payload["origin"],
+        destination=payload["destination"],
+        earliest_departure=parse_iso(payload["earliest_departure"]),
+        latest_arrival=parse_iso(payload["latest_arrival"]),
+        created_version=version,
+        confirmed_version=version,
+        status="confirmed",
+        legs=[_build_leg(leg) for leg in payload["legs"]],
+        effective_from=parse_iso(payload["effective_from"]),
+    )

@@ -2,8 +2,8 @@
 
 All mutating operations go through exactly one ``IMMEDIATE`` transaction and
 produce exactly one new version. Operations that must decide on a complete,
-externally observable state (approval in particular) require an explicit
-``expected_version``; a stale base raises :class:`ConflictError`.
+externally observable state (approval, closures, reservations) require an
+explicit ``expected_version``; a stale base raises :class:`ConflictError`.
 """
 
 from __future__ import annotations
@@ -18,17 +18,24 @@ from .engine import (
     blocked_entries,
     coordination_report,
     evaluate_application,
+    interruption_for_closure,
+    plan_itinerary,
+    reservation_conflicts,
+    travel_blockers,
 )
 from .errors import ConflictError, DomainError
-from .models import Permit, Snapshot, Window
+from .models import OPEN_END, Network, Permit, Reservation, Snapshot, Window
 from .store import (
     CLOSURE_ENDED,
     CLOSURE_STARTED,
     NETWORK_SET,
+    NETWORK_RESERVE_CONFIGURED,
     PERMIT_APPROVED,
     PERMIT_REJECTED,
     PERMIT_SUBMITTED,
     PERMIT_WITHDRAWN,
+    RESERVATION_CONFIRMED,
+    RESERVATION_RENEWED,
     EventStore,
 )
 from .timeutil import to_iso, utcnow
@@ -84,14 +91,53 @@ class Service:
 
     def set_network(self, payload, expected_version: int) -> dict[str, Any]:
         snap = self.store.replay()
-        if snap.closures or snap.permits:
+        if snap.network is not None and snap.network.reservable:
             raise DomainError(
-                "network cannot be replaced while permits or emergency closures exist"
+                "network is frozen once reservation travel times have been configured"
+            )
+        if snap.closures or snap.permits or snap.reservations:
+            raise DomainError(
+                "network cannot be replaced while permits, emergency closures "
+                "or reservations exist"
             )
         self._validate_network_payload(payload)
         body = payload.model_dump()
         version = self.store.append(NETWORK_SET, body, expected_version)
         return {"version": version, "network": body}
+
+    def configure_reservations(self, payload) -> dict[str, Any]:
+        """One-time configuration of reservable edges and travel times.
+
+        Applies to an already-registered network. Afterwards neither the
+        network nor these durations may change; before this call the original
+        endpoints behave exactly as they always did.
+        """
+        snap = self._head_snapshot_for_write(payload.expected_version)
+        network = snap.network
+        if network is None:
+            raise DomainError("no road network has been defined yet")
+        if network.reservable:
+            raise DomainError(
+                "reservation travel times are already configured and cannot be changed"
+            )
+        seen: set[str] = set()
+        for r in payload.reserve_edges:
+            if r.edge_id not in network.edges:
+                raise DomainError(f"reserve edge {r.edge_id} is not part of the network")
+            if r.edge_id in seen:
+                raise DomainError(f"duplicate reserve edge id: {r.edge_id}")
+            if r.minutes <= 0:
+                raise DomainError(
+                    f"reserve edge {r.edge_id}: travel time must be a positive number of minutes"
+                )
+            seen.add(r.edge_id)
+        body = {"reserve_edges": payload.model_dump()["reserve_edges"]}
+        version = self.store.append(NETWORK_RESERVE_CONFIGURED, body, payload.expected_version)
+        return {
+            "version": version,
+            "network_frozen": True,
+            "reserve_edges": body["reserve_edges"],
+        }
 
     @staticmethod
     def _validate_network_payload(payload) -> None:
@@ -103,6 +149,17 @@ class Service:
             edge_ids.add(e.edge_id)
             node_ids.add(e.from_node)
             node_ids.add(e.to_node)
+        reserve_ids: set[str] = set()
+        for r in payload.reserve_edges:
+            if r.edge_id not in edge_ids:
+                raise DomainError(f"reserve edge {r.edge_id} is not part of the network")
+            if r.edge_id in reserve_ids:
+                raise DomainError(f"duplicate reserve edge id: {r.edge_id}")
+            if r.minutes <= 0:
+                raise DomainError(
+                    f"reserve edge {r.edge_id}: travel time must be a positive number of minutes"
+                )
+            reserve_ids.add(r.edge_id)
         zone_ids: set[str] = set()
         for z in payload.zones:
             if z.zone_id in zone_ids:
@@ -144,10 +201,17 @@ class Service:
         self._require_network(snap)
         occupations = self._occupations_to_windows(payload.occupations, snap.network.edges)
         ev = evaluate_application(snap, occupations)
-        return _evaluation_to_dict(ev)
+        conflicts = reservation_conflicts(
+            snap, occupations, payload.processed_at or utcnow()
+        )
+        return _evaluation_to_dict(ev, conflicts)
 
     def approve_permit(
-        self, permit_id: str, expected_version: int, note: str
+        self,
+        permit_id: str,
+        expected_version: int,
+        note: str,
+        processed_at: datetime | None = None,
     ) -> dict[str, Any]:
         # The read, the policy check and the write happen against one single
         # head version; any concurrent commit invalidates expected_version.
@@ -156,14 +220,17 @@ class Service:
         permit = self._get_permit(snap, permit_id)
         if permit.status != "pending":
             raise DomainError(f"permit {permit_id} is {permit.status}, only pending permits can be approved")
+        processed_at = processed_at or utcnow()
 
         ev = evaluate_application(snap, permit.occupations)
-        if not ev.feasible:
+        conflicts = reservation_conflicts(snap, permit.occupations, processed_at)
+        if not ev.feasible or conflicts:
             return {
                 "version": expected_version,
                 "permit_id": permit_id,
                 "approved": False,
-                "evaluation": _evaluation_to_dict(ev),
+                "evaluation": _evaluation_to_dict(ev, conflicts),
+                "reservation_conflicts": _conflicts_to_dict(conflicts),
             }
         version = self.store.append(
             PERMIT_APPROVED,
@@ -174,17 +241,23 @@ class Service:
             "version": version,
             "permit_id": permit_id,
             "approved": True,
-            "evaluation": _evaluation_to_dict(ev),
+            "evaluation": _evaluation_to_dict(ev, conflicts),
+            "reservation_conflicts": [],
         }
 
     def reject_permit(
-        self, permit_id: str, expected_version: int, note: str
+        self,
+        permit_id: str,
+        expected_version: int,
+        note: str,
+        processed_at: datetime | None = None,
     ) -> dict[str, Any]:
         snap = self._head_snapshot_for_write(expected_version)
         permit = self._get_permit(snap, permit_id)
         if permit.status != "pending":
             raise DomainError(f"permit {permit_id} is {permit.status}, only pending permits can be rejected")
         ev = evaluate_application(snap, permit.occupations)
+        conflicts = reservation_conflicts(snap, permit.occupations, processed_at or utcnow())
         version = self.store.append(
             PERMIT_REJECTED,
             {"permit_id": permit_id, "note": note},
@@ -194,7 +267,8 @@ class Service:
             "version": version,
             "permit_id": permit_id,
             "status": "rejected",
-            "evaluation": _evaluation_to_dict(ev),
+            "evaluation": _evaluation_to_dict(ev, conflicts),
+            "reservation_conflicts": _conflicts_to_dict(conflicts),
         }
 
     def withdraw_permit(
@@ -226,7 +300,7 @@ class Service:
     # -- emergency closures ------------------------------------------------
 
     def start_closure(self, payload) -> dict[str, Any]:
-        snap = self.store.replay()
+        snap = self._head_snapshot_for_write(payload.expected_version)
         self._require_network(snap)
         if payload.edge_id not in snap.network.edges:
             raise DomainError(f"edge {payload.edge_id} is not part of the network")
@@ -235,9 +309,40 @@ class Service:
                 raise DomainError(f"edge {payload.edge_id} already has an open emergency closure")
         eff = payload.effective_at or utcnow()
         closure_id = "closure_" + uuid.uuid4().hex[:12]
+
+        # Every trip cut by this closure is recorded in the closure event. One
+        # append => one version: the closure and the releases are atomic, so
+        # no itinerary is ever left half-released.
+        processed_at = payload.processed_at or utcnow()
+        closure_window = Window(eff, OPEN_END)
+        interruptions = []
+        for reservation in sorted(snap.reservations.values(), key=lambda r: r.reservation_id):
+            action = interruption_for_closure(
+                reservation, payload.edge_id, closure_window, processed_at
+            )
+            if action is not None:
+                interruptions.append(action)
+
+        released = [leg for item in interruptions for leg in item["released_legs"]]
+        persisted = [
+            {
+                "reservation_id": item["reservation_id"],
+                "kept_legs": item["kept_legs"],
+                "released_legs": item["released_legs"],
+                "stop_node": item["stop_node"],
+                "stop_arrival": to_iso(item["stop_arrival"]),
+            }
+            for item in interruptions
+        ]
         version = self.store.append(
             CLOSURE_STARTED,
-            {"closure_id": closure_id, "edge_id": payload.edge_id, "reason": payload.reason},
+            {
+                "closure_id": closure_id,
+                "edge_id": payload.edge_id,
+                "reason": payload.reason,
+                "released_legs": released,
+                "interruptions": persisted,
+            },
             payload.expected_version,
             effective_at=eff,
         )
@@ -247,6 +352,16 @@ class Service:
             "edge_id": payload.edge_id,
             "effective_at": to_iso(eff),
             "status": "open",
+            "interrupted_reservations": [
+                {
+                    "reservation_id": item["reservation_id"],
+                    "vehicle_id": item["vehicle_id"],
+                    "stop_node": item["stop_node"],
+                    "stop_arrival": to_iso(item["stop_arrival"]),
+                    "released_legs": item["released_legs"],
+                }
+                for item in interruptions
+            ],
         }
 
     def end_closure(self, closure_id: str, payload) -> dict[str, Any]:
@@ -270,6 +385,165 @@ class Service:
             "closure_id": closure_id,
             "effective_at": to_iso(eff),
             "status": "ended",
+        }
+
+    # -- rescue-vehicle reservations --------------------------------------
+
+    def _require_reservable(self, snap: Snapshot, action: str) -> Network:
+        self._require_network(snap)
+        network = snap.network
+        assert network is not None
+        if not network.reservable:
+            raise DomainError(
+                f"{action} requires reservation travel times configured on the network"
+            )
+        return network
+
+    def _plan(
+        self,
+        snap: Snapshot,
+        network: Network,
+        origin: str,
+        destination: str,
+        earliest_departure: datetime,
+        latest_arrival: datetime,
+        requested_at: datetime,
+        exclude_vehicle: str | None = None,
+    ):
+        not_before = max(earliest_departure, requested_at)
+        return plan_itinerary(
+            network,
+            origin,
+            destination,
+            not_before,
+            latest_arrival,
+            travel_blockers(snap, exclude_vehicle=exclude_vehicle),
+        )
+
+    def plan_reservation(self, payload) -> dict[str, Any]:
+        """Dry run: earliest itinerary, without creating a reservation."""
+        snap = self.snapshot(payload.at_version)
+        network = self._require_reservable(snap, "reservation planning")
+        requested_at = payload.requested_at or utcnow()
+        itinerary = self._plan(
+            snap,
+            network,
+            payload.origin,
+            payload.destination,
+            payload.earliest_departure,
+            payload.latest_arrival,
+            requested_at,
+            exclude_vehicle=payload.vehicle_id,
+        )
+        return _itinerary_to_dict(itinerary)
+
+    def create_reservation(self, payload) -> dict[str, Any]:
+        snap = self._head_snapshot_for_write(payload.expected_version)
+        network = self._require_reservable(snap, "a reservation")
+        requested_at = payload.requested_at or utcnow()
+        if payload.origin not in network.nodes:
+            raise DomainError(f"origin {payload.origin} is not part of the network")
+        if payload.destination not in network.nodes:
+            raise DomainError(f"destination {payload.destination} is not part of the network")
+
+        itinerary = self._plan(
+            snap,
+            network,
+            payload.origin,
+            payload.destination,
+            payload.earliest_departure,
+            payload.latest_arrival,
+            requested_at,
+            exclude_vehicle=payload.vehicle_id,
+        )
+        if not itinerary.feasible:
+            # Nothing is reserved when no journey works: no event is written.
+            return {
+                "version": snap.version,
+                "confirmed": False,
+                "reservation": None,
+                "reason": itinerary.reason,
+                "itinerary": _itinerary_to_dict(itinerary),
+            }
+
+        reservation_id = "reservation_" + uuid.uuid4().hex[:12]
+        body = {
+            "reservation_id": reservation_id,
+            "vehicle_id": payload.vehicle_id,
+            "origin": payload.origin,
+            "destination": payload.destination,
+            "earliest_departure": to_iso(itinerary.not_before),
+            "latest_arrival": to_iso(payload.latest_arrival),
+            "effective_from": to_iso(itinerary.not_before),
+            "legs": [_leg_to_payload(leg) for leg in itinerary.legs],
+        }
+        version = self.store.append(RESERVATION_CONFIRMED, body, payload.expected_version)
+        reservation = self.store.replay().reservations[reservation_id]
+        return {
+            "version": version,
+            "confirmed": True,
+            "reason": None,
+            "reservation": _reservation_to_dict(reservation),
+            "itinerary": _itinerary_to_dict(itinerary),
+        }
+
+    def renew_reservation(self, reservation_id: str, payload) -> dict[str, Any]:
+        """Re-book an interrupted trip from its stop node under the same id.
+
+        The renewed trip may not depart before the vehicle is ready at the
+        stop, nor before this processing instant, and must still reach the
+        original destination by the original deadline. A failed renewal
+        writes nothing, so the interruption remains exactly as it was.
+        """
+        snap = self._head_snapshot_for_write(payload.expected_version)
+        network = self._require_reservable(snap, "a renewal")
+        if reservation_id not in snap.reservations:
+            raise DomainError(f"reservation {reservation_id} not found")
+        reservation = snap.reservations[reservation_id]
+        if reservation.status != "interrupted":
+            raise DomainError(
+                f"reservation {reservation_id} is {reservation.status}, only interrupted "
+                "reservations can be renewed"
+            )
+        requested_at = payload.requested_at or utcnow()
+        ready = reservation.stop_arrival
+        assert ready is not None and reservation.stop_node is not None
+        # Never earlier than the stop becoming ready, this processing instant,
+        # or the original earliest departure the dispatcher asked for.
+        not_before = max(ready, requested_at, reservation.earliest_departure)
+
+        itinerary = self._plan(
+            snap,
+            network,
+            reservation.stop_node,
+            reservation.destination,
+            not_before,
+            reservation.latest_arrival,
+            requested_at,
+            exclude_vehicle=reservation.vehicle_id,
+        )
+        if not itinerary.feasible:
+            return {
+                "version": snap.version,
+                "confirmed": False,
+                "reservation": None,
+                "reason": itinerary.reason,
+                "itinerary": _itinerary_to_dict(itinerary),
+            }
+
+        body = {
+            "reservation_id": reservation.reservation_id,
+            "effective_from": to_iso(itinerary.not_before),
+            "legs": [_leg_to_payload(leg) for leg in itinerary.legs],
+        }
+        version = self.store.append(RESERVATION_RENEWED, body, payload.expected_version)
+        updated = self.store.replay().reservations[reservation_id]
+        return {
+            "version": version,
+            "confirmed": True,
+            "reason": None,
+            "reservation": _reservation_to_dict(updated),
+            "itinerary": _itinerary_to_dict(itinerary),
         }
 
     # -- reads -------------------------------------------------------------
@@ -332,7 +606,9 @@ def _version_anchor(snap: Snapshot) -> datetime:
     return snap.anchor if snap.anchor is not None else utcnow()
 
 
-def _evaluation_to_dict(ev: Evaluation) -> dict[str, Any]:
+def _evaluation_to_dict(
+    ev: Evaluation, conflicts: list | None = None
+) -> dict[str, Any]:
     return {
         "feasible": ev.feasible,
         "window": {"start": to_iso(ev.window_start), "end": to_iso(ev.window_end)},
@@ -351,6 +627,75 @@ def _evaluation_to_dict(ev: Evaluation) -> dict[str, Any]:
             }
             for v in ev.violations
         ],
+        "reservation_conflicts": _conflicts_to_dict(conflicts or []),
+    }
+
+
+def _conflicts_to_dict(conflicts: list) -> list[dict[str, Any]]:
+    return [
+        {
+            "reservation_id": c.reservation_id,
+            "vehicle_id": c.vehicle_id,
+            "edge_id": c.edge_id,
+            "start": to_iso(c.start),
+            "end": to_iso(c.end),
+        }
+        for c in conflicts
+    ]
+
+
+def _leg_to_payload(leg) -> dict[str, Any]:
+    return {
+        "edge_id": leg.edge_id,
+        "from_node": leg.from_node,
+        "to_node": leg.to_node,
+        "enter_at": to_iso(leg.enter_at),
+        "exit_at": to_iso(leg.exit_at),
+    }
+
+
+def _itinerary_to_dict(itinerary) -> dict[str, Any]:
+    return {
+        "feasible": itinerary.feasible,
+        "reason": itinerary.reason,
+        "origin": itinerary.origin,
+        "destination": itinerary.destination,
+        "not_before": to_iso(itinerary.not_before),
+        "latest_arrival": to_iso(itinerary.latest_arrival),
+        "departure_at": None if itinerary.departure_at is None else to_iso(itinerary.departure_at),
+        "arrival_at": None if itinerary.arrival_at is None else to_iso(itinerary.arrival_at),
+        "legs": [_leg_to_payload(leg) for leg in itinerary.legs],
+    }
+
+
+def _reservation_to_dict(reservation: Reservation) -> dict[str, Any]:
+    return {
+        "reservation_id": reservation.reservation_id,
+        "vehicle_id": reservation.vehicle_id,
+        "origin": reservation.origin,
+        "destination": reservation.destination,
+        "earliest_departure": to_iso(reservation.earliest_departure),
+        "latest_arrival": to_iso(reservation.latest_arrival),
+        "status": reservation.status,
+        "created_version": reservation.created_version,
+        "confirmed_version": reservation.confirmed_version,
+        "effective_from": to_iso(reservation.effective_from),
+        "interrupted_version": reservation.interrupted_version,
+        "interrupted_at": None
+        if reservation.interrupted_at is None
+        else to_iso(reservation.interrupted_at),
+        "stop_node": reservation.stop_node,
+        "stop_arrival": None
+        if reservation.stop_arrival is None
+        else to_iso(reservation.stop_arrival),
+        "departure_at": None
+        if not reservation.legs
+        else to_iso(reservation.legs[0].enter_at),
+        "arrival_at": None
+        if not reservation.legs
+        else to_iso(reservation.legs[-1].exit_at),
+        "legs": [_leg_to_payload(leg) for leg in reservation.legs],
+        "released_legs": [_leg_to_payload(leg) for leg in reservation.released_legs],
     }
 
 

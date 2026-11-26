@@ -1,7 +1,8 @@
 # 市政施工占道审批后端
 
 基于 **Python + FastAPI + SQLite** 的事件溯源（event-sourced）后端，处理有向路网上的
-施工占道许可审批、突发紧急封路、许可撤回以及封路后的协调判定。
+施工占道许可审批、突发紧急封路、许可撤回、封路后的协调判定，以及**抢修车通行预约**
+（含封路中断与从停靠点续订）。
 
 ## 核心业务规则
 
@@ -27,6 +28,123 @@
    批准/驳回/撤回/解封必须携带 `expected_version`，基准过期返回 `409`，保证批准只依据
    一个完整、可观察的版本。
 
+## 抢修车通行预约
+
+在**已登记**的路网上一次性配置参与预约的有向路段及其正整数分钟通行时长；配置前原
+接口照常使用，配置后该路网与这些时长都被冻结（`POST /api/v1/network` 再次替换会 400）。
+
+- **行程规则**：调度员给出起点、不同的终点、最早出发时刻、最晚到达时刻。可在节点等待，
+  每段在**整分钟**进入，占用其半开区间 `[进入, 驶出)`；`驶出 = 进入 + 通行时长`。
+  全程的每一段都不得与**已批准施工、紧急封闭或其它车辆的有效预约**重叠。返回**最早到达**
+  的行程，列出各段进入/驶出时刻。
+- **时间边界**：不得早于本次办理时刻（`requested_at`，缺省为服务器时钟）出发，也不得晚于
+  `latest_arrival` 到达。全部时间带时区（naive 时间返回 422）。
+- **无可行行程不占路**：没有行程时返回 `confirmed=false`，不写任何事件、不占用任何路段。
+- **新批施工**：在原有审批规则之外，还不得与**尚未驶完**的有效预约（`exit_at > processed_at`）
+  重叠；`approve` 返回 `approved=false` 并在 `reservation_conflicts` 中指出冲突预约、
+  相交路段与时段（`evaluate` 干跑同样返回该字段）。
+- **紧急封路**：仍可直接登记。对每趟受影响的车，从「办理封路时尚未进入、且与这次封闭相交
+  的第一段」起，释放该段及整段后续行程；保留此前各段（含办理时**已进入**的路段）。
+  记录停靠节点与抵达时刻（`stop_node` / `stop_arrival`）；若第一段就中断，停靠点为起点，
+  就绪时刻为办理时刻。封闭、全部释放与停靠记录在**同一个版本**的一个事件里提交，绝不
+  半途而废。
+- **续订**：用原预约号从停靠点续订，出发不早于 `max(stop_arrival, requested_at, 原最早出发时刻)`，仍须在
+  原 `latest_arrival` 前抵达原终点。续订失败不写事件，原中断状态原样保留。
+- **解封不自动恢复**：重开封闭只影响未来的可达性判定，已释放的路段不会自动回来；需要时由
+  调度员按原预约号续订。
+- 预约、续订、施工审批、紧急封闭共用同一事件日志与单调版本；可用 `at_version` 查询预约在
+  当时的行程与状态（如中断前的完整行程），重启后由事件重放继续调度。
+- 纯路网计算，不接车辆定位或地图服务。
+
+### 预约接口
+
+| 方法 & 路径 | 说明 |
+| --- | --- |
+| `POST /api/v1/network/reservations` | 一次性配置可预约有向路段与整数分钟通行时长 |
+| `POST /api/v1/reservations/plan` | 干跑：返回最早到达行程，不预约、不写事件 |
+| `POST /api/v1/reservations` | 办理预约：成功 201；无可行行程 200 + `confirmed=false` 且不占路 |
+| `GET  /api/v1/reservations?at_version=` | 预约列表（可查历史版本） |
+| `GET  /api/v1/reservations/{id}?at_version=` | 单个预约的行程、状态、停靠点（可查历史） |
+| `POST /api/v1/reservations/{id}/renew` | 从中断停靠点续订：成功 201；失败 200，原状态不变 |
+
+`POST /api/v1/network` 的请求体新增可选 `reserve_edges: [{edge_id, minutes}]`，便于在建网
+时直接配置；`approve` / `reject` / `POST /api/v1/closures` 新增可选 `processed_at`
+（审批/封路的办理时刻，缺省为服务器时钟），用于判断哪些路段「已进入」、哪些预约「尚未驶完」。
+
+### 使用示例（curl）
+
+```bash
+BASE=http://127.0.0.1:8000
+head() { curl -sS "$BASE/api/v1/versions/head" | python3 -c 'import sys,json;print(json.load(sys.stdin)["head_version"])'; }
+
+# 0) 配置可预约路段（一次性；之后路网冻结）
+curl -sS -X POST "$BASE/api/v1/network/reservations" -H 'Content-Type: application/json' -d '{
+  "expected_version": '"$(head)"',
+  "reserve_edges": [{"edge_id":"e1","minutes":5},{"edge_id":"e3","minutes":2}]
+}'
+
+# 1) 干跑：查看最早到达行程
+curl -sS -X POST "$BASE/api/v1/reservations/plan" -H 'Content-Type: application/json' -d '{
+  "origin":"n1","destination":"n3",
+  "earliest_departure":"2026-12-01T08:00:00Z","latest_arrival":"2026-12-01T09:00:00Z",
+  "requested_at":"2026-11-26T10:00:00Z"}'
+
+# 2) 正式预约（成功 201；无可行行程 200 且不写事件）
+curl -sS -X POST "$BASE/api/v1/reservations" -H 'Content-Type: application/json' -d '{
+  "expected_version": '"$(head)"', "vehicle_id":"medic-1",
+  "origin":"n1","destination":"n3",
+  "earliest_departure":"2026-12-01T08:00:00Z","latest_arrival":"2026-12-01T09:00:00Z",
+  "requested_at":"2026-11-26T10:00:00Z"}'
+
+# 3) 紧急封路（会中断受影响行程并返回停靠点）
+curl -sS -X POST "$BASE/api/v1/closures" -H 'Content-Type: application/json' -d '{
+  "edge_id":"e3","expected_version": '"$(head)"',
+  "effective_at":"2026-12-01T08:06:00Z","processed_at":"2026-12-01T08:06:00Z"}'
+
+# 4) 解封后，用原预约号从停靠点续订
+curl -sS -X POST "$BASE/api/v1/reservations/reservation_xxx/renew" -H 'Content-Type: application/json' -d '{
+  "expected_version": '"$(head)"', "requested_at":"2026-12-01T08:10:00Z"}'
+
+# 5) 历史查询：该预约在某个历史版本的行程与状态
+curl -sS "$BASE/api/v1/reservations/reservation_xxx?at_version=8"
+```
+
+### 典型预约响应
+
+```json
+{
+  "version": 6,
+  "confirmed": true,
+  "reservation": {
+    "reservation_id": "reservation_ab12",
+    "vehicle_id": "medic-1",
+    "origin": "n1",
+    "destination": "n3",
+    "status": "confirmed",
+    "effective_from": "2026-12-01T08:00:00Z",
+    "departure_at": "2026-12-01T08:00:00Z",
+    "arrival_at": "2026-12-01T08:09:00Z",
+    "legs": [
+      {"edge_id": "e1", "from_node": "n1", "to_node": "n2",
+       "enter_at": "2026-12-01T08:00:00Z", "exit_at": "2026-12-01T08:05:00Z"},
+      {"edge_id": "e3", "from_node": "n2", "to_node": "n4",
+       "enter_at": "2026-12-01T08:05:00Z", "exit_at": "2026-12-01T08:07:00Z"}
+    ],
+    "released_legs": []
+  },
+  "itinerary": {"feasible": true, "arrival_at": "2026-12-01T08:09:00Z", "...": "..."}
+}
+```
+
+封路中断时，`POST /api/v1/closures` 的响应带 `interrupted_reservations`：
+
+```json
+[{"reservation_id": "reservation_ab12", "vehicle_id": "medic-1",
+  "stop_node": "n2", "stop_arrival": "2026-12-01T08:05:00Z",
+  "released_legs": [{"edge_id": "e3", "enter_at": "2026-12-01T08:05:00Z",
+                     "exit_at": "2026-12-01T08:07:00Z"}]}]
+```
+
 ## 时间语义
 
 - 所有时间必须带时区（naive datetime 返回 422），内部统一 UTC。
@@ -43,11 +161,11 @@ app/
   models.py     # Window / Network / Permit / Closure / Snapshot 等纯领域模型
   errors.py     # DomainError(400) / ConflictError(409)
   store.py      # SQLite 只追加事件存储与重放
-  engine.py     # BFS 可达性、原子时间切片、申请评估、协调分类（纯函数）
+  engine.py     # BFS 可达性、原子时间切片、申请评估、协调分类、行程规划（纯函数）
   service.py    # 事务编排与业务校验
   schemas.py    # Pydantic 入参/出参模型
   api.py        # FastAPI 路由与异常映射，create_app(db_path) 工厂
-tests/          # 22 个 pytest 用例（HTTP 端到端 + 真实线程并发）
+tests/          # 49 个 pytest 用例（HTTP 端到端 + 真实线程并发 + 预约/中断/续订）
 scripts/smoke.sh
 ```
 
@@ -76,7 +194,7 @@ bash scripts/smoke.sh            # 需要先启动服务器
 | `GET  /api/v1/network?at_version=` | 查询（历史版本）路网 |
 | `POST /api/v1/permits?expected_version=` | 提交许可申请（可多路边、多窗口） |
 | `POST /api/v1/permits/evaluate` | 干跑审批规则，不产生事件 |
-| `POST /api/v1/permits/{id}/approve` | 批准；不可行时返回 200 + 完整违规证据 |
+| `POST /api/v1/permits/{id}/approve` | 批准；不可行或与有效预约冲突时返回 200 + 证据 |
 | `POST /api/v1/permits/{id}/reject` | 驳回（同样附带评估证据） |
 | `POST /api/v1/permits/{id}/withdraw` | 撤回，只截断未来占用 |
 | `POST /api/v1/closures` | 紧急封闭（绕过审批规则，仍做版本校验） |
@@ -85,6 +203,9 @@ bash scripts/smoke.sh            # 需要先启动服务器
 | `GET  /api/v1/status/blocked?at_version=&as_of=` | 某时刻受阻入口与封闭边 |
 | `GET  /api/v1/permits` / `/{id}` / `/closures` | 状态与历史版本查询 |
 | `GET  /api/v1/versions/head` / `/events` | 版本头与完整事件日志 |
+| `POST /api/v1/network/reservations` | 一次性配置可预约路段与通行时长 |
+| `POST /api/v1/reservations/plan` / `POST /api/v1/reservations` | 行程干跑 / 办理预约 |
+| `GET  /api/v1/reservations` / `/{id}` / `POST /{id}/renew` | 预约查询与停靠点续订 |
 
 ### 典型协调响应
 
@@ -120,4 +241,9 @@ bash scripts/smoke.sh            # 需要先启动服务器
   无需增量算法或外部依赖。
 - **乐观并发而非长事务锁**：读写之间不持锁，提交时由 SQLite `BEGIN IMMEDIATE` +
   `expected_version` 双重保证，冲突方收到 409 后基于新 head 重试。
-- 路网一旦存在许可或封闭即禁止整体替换，避免历史事件引用失效的边/节点。
+- 路网一旦存在许可或封闭即禁止整体替换，避免历史事件引用失效的边/节点；一旦配置了
+  抢修预约通行时长，路网与时长都冻结，保证历史行程的时刻表永远可复现。
+- **时变最短路**：等待只发生在节点、且允许任意等待，因此节点的最早到达标签即可支配所有更晚
+  的标签，单标签 Dijkstra 已能得到最早到达行程；每段入口从可用时刻向上取整到整分钟。
+- **中断与释放原子化**：封路事件本身携带受影响的行程与停靠记录，一次追加即完成「封闭 +
+  释放 + 停靠」，不会出现只释放半条行程的中间状态。
