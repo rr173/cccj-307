@@ -1,0 +1,230 @@
+"""FastAPI application: HTTP boundary around the service layer."""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from typing import Any
+
+from fastapi import FastAPI, Query
+from fastapi.responses import JSONResponse
+
+from .errors import ConflictError, DomainError
+from .schemas import (
+    ClosureIn,
+    DecisionIn,
+    EvaluateIn,
+    NetworkIn,
+    PermitIn,
+    ReopenIn,
+    WithdrawIn,
+)
+from .service import Service
+from .store import EventStore
+from .timeutil import parse_iso, to_iso
+
+DB_PATH = os.environ.get("ROAD_DB_PATH", os.path.join("data", "roadworks.db"))
+
+
+def create_app(db_path: str = DB_PATH) -> FastAPI:
+    app = FastAPI(
+        title="Municipal Road-Occupancy Approval API",
+        version="1.0.0",
+        description="Event-sourced approval and emergency-closure service.",
+    )
+    store = EventStore(db_path)
+    service = Service(store)
+
+    @app.exception_handler(DomainError)
+    async def _domain_handler(_request, exc: DomainError):
+        return JSONResponse(status_code=400, content={"error": "domain_rule", "detail": str(exc)})
+
+    @app.exception_handler(ConflictError)
+    async def _conflict_handler(_request, exc: ConflictError):
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": "version_conflict",
+                "detail": str(exc),
+                "expected_version": exc.expected,
+                "head_version": exc.actual,
+            },
+        )
+
+    @app.exception_handler(ValueError)
+    async def _value_handler(_request, exc: ValueError):
+        return JSONResponse(status_code=400, content={"error": "invalid_input", "detail": str(exc)})
+
+    @app.get("/healthz")
+    def healthz():
+        return {"status": "ok", "head_version": store.head_version()}
+
+    _register_routes(app, store, service)
+    return app
+
+
+def _register_routes(app: FastAPI, store: EventStore, service: Service) -> None:
+    # -- network ------------------------------------------------------------
+
+    @app.post("/api/v1/network", status_code=201)
+    def define_network(
+        body: NetworkIn,
+        expected_version: int = Query(..., ge=0, description="Head version this write is based on"),
+    ):
+        return service.set_network(body, expected_version)
+
+    @app.get("/api/v1/network")
+    def get_network(at_version: int | None = Query(None, ge=0)):
+        snap = service.snapshot(at_version)
+        if snap.network is None:
+            return {"version": snap.version, "network": None}
+        net = snap.network
+        return {
+            "version": snap.version,
+            "network": {
+                "nodes": sorted(net.nodes),
+                "edges": [
+                    {"edge_id": eid, "from_node": u, "to_node": v}
+                    for eid, (u, v) in sorted(net.edges.items())
+                ],
+                "zones": [
+                    {
+                        "zone_id": z.zone_id,
+                        "entries": sorted(z.entries),
+                        "exits": sorted(z.exits),
+                    }
+                    for z in sorted(net.zones.values(), key=lambda z: z.zone_id)
+                ],
+            },
+        }
+
+    # -- permits ------------------------------------------------------------
+
+    @app.post("/api/v1/permits", status_code=201)
+    def submit_permit(
+        body: PermitIn,
+        expected_version: int | None = Query(None, ge=0, description="Optional concurrency guard"),
+    ):
+        return service.submit_permit(body, expected_version)
+
+    @app.post("/api/v1/permits/evaluate")
+    def evaluate_permit(body: EvaluateIn):
+        """Dry-run the approval rule without creating an event."""
+        return service.evaluate_permit(body)
+
+    @app.get("/api/v1/permits")
+    def list_permits(at_version: int | None = Query(None, ge=0)):
+        snap = service.snapshot(at_version)
+        return {
+            "version": snap.version,
+            "permits": [
+                _permit_dict(p)
+                for p in sorted(snap.permits.values(), key=lambda p: p.permit_id)
+            ],
+        }
+
+    @app.get("/api/v1/permits/{permit_id}")
+    def get_permit(permit_id: str, at_version: int | None = Query(None, ge=0)):
+        snap = service.snapshot(at_version)
+        permit = service._get_permit(snap, permit_id)
+        return {"version": snap.version, "permit": _permit_dict(permit)}
+
+    @app.post("/api/v1/permits/{permit_id}/approve")
+    def approve_permit(permit_id: str, body: DecisionIn):
+        return service.approve_permit(permit_id, body.expected_version, body.note)
+
+    @app.post("/api/v1/permits/{permit_id}/reject")
+    def reject_permit(permit_id: str, body: DecisionIn):
+        return service.reject_permit(permit_id, body.expected_version, body.note)
+
+    @app.post("/api/v1/permits/{permit_id}/withdraw")
+    def withdraw_permit(permit_id: str, body: WithdrawIn):
+        return service.withdraw_permit(permit_id, body.expected_version, body.effective_at)
+
+    # -- emergency closures -------------------------------------------------
+
+    @app.post("/api/v1/closures", status_code=201)
+    def start_closure(body: ClosureIn):
+        # Emergency action bypasses approval rules but is still serialized as a
+        # versioned event; expected_version guards against lost updates.
+        return service.start_closure(body)
+
+    @app.post("/api/v1/closures/{closure_id}/reopen")
+    def reopen_closure(closure_id: str, body: ReopenIn):
+        return service.end_closure(closure_id, body)
+
+    @app.get("/api/v1/closures")
+    def list_closures(at_version: int | None = Query(None, ge=0)):
+        snap = service.snapshot(at_version)
+        return {
+            "version": snap.version,
+            "closures": [
+                {
+                    "closure_id": c.closure_id,
+                    "edge_id": c.edge_id,
+                    "reason": c.reason,
+                    "start": to_iso(c.start),
+                    "end": None if c.end is None else to_iso(c.end),
+                    "status": "open" if c.end is None else "ended",
+                    "created_version": c.created_version,
+                    "ended_version": c.ended_version,
+                }
+                for c in sorted(snap.closures.values(), key=lambda c: c.created_version)
+            ],
+        }
+
+    # -- coordination and status --------------------------------------------
+
+    @app.get("/api/v1/coordination")
+    def coordination(
+        at_version: int | None = Query(None, ge=0, description="Recorded version to judge against"),
+        as_of: datetime | None = Query(None, description="Judgment anchor (defaults to version time)"),
+    ):
+        anchor = parse_iso(as_of.isoformat()) if as_of is not None else None
+        return service.coordination(at_version, anchor)
+
+    @app.get("/api/v1/status/blocked")
+    def blocked_now(
+        at_version: int | None = Query(None, ge=0),
+        as_of: datetime | None = Query(None),
+    ):
+        anchor = parse_iso(as_of.isoformat()) if as_of is not None else None
+        return service.blocked_now(at_version, anchor)
+
+    # -- event log / versions ------------------------------------------------
+
+    @app.get("/api/v1/versions/head")
+    def head_version():
+        return {"head_version": store.head_version()}
+
+    @app.get("/api/v1/versions/events")
+    def list_events():
+        return {"events": store.list_event_rows()}
+
+
+# -- serializers ------------------------------------------------------------
+
+
+def _permit_dict(p) -> dict[str, Any]:
+    return {
+        "permit_id": p.permit_id,
+        "applicant": p.applicant,
+        "reason": p.reason,
+        "status": p.status,
+        "created_version": p.created_version,
+        "decided_version": p.decided_version,
+        "withdrawn_version": p.withdrawn_version,
+        "withdrawn_at": None if p.withdrawn_at is None else to_iso(p.withdrawn_at),
+        "occupations": {
+            edge: [{"start": to_iso(w.start), "end": to_iso(w.end)} for w in windows]
+            for edge, windows in sorted(p.occupations.items())
+        },
+        "active_occupations": {
+            edge: [{"start": to_iso(w.start), "end": to_iso(w.end)} for w in windows]
+            for edge, windows in sorted(p.active_windows().items())
+        },
+    }
+
+
+# Module-level ASGI application (uses ROAD_DB_PATH or the default data dir).
+app = create_app()
