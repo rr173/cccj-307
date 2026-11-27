@@ -7,7 +7,7 @@ HTTP 422 so that half-open window semantics stay unambiguous.
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -204,6 +204,99 @@ class RenewalIn(BaseModel):
     @classmethod
     def _tz(cls, v: datetime | None) -> datetime | None:
         return None if v is None else _aware(v)
+
+
+class SiteWorkStartIn(BaseModel):
+    """Register the server-accepted actual start and promised return deadline."""
+
+    model_config = {"extra": "ignore"}
+
+    expected_version: int | None = Field(default=None, ge=0)
+    permit_id: str | None = None
+    edge_id: str | None = None
+    due_at: datetime | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _aliases_and_required(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if out.get("edge_id") is None:
+            for key in ("edge", "edgeId", "road_edge_id", "segment_id"):
+                if out.get(key):
+                    out["edge_id"] = out[key]
+                    break
+        if out.get("permit_id") is None:
+            for key in ("permit", "permitId", "permit_no", "permit_number"):
+                if out.get(key):
+                    out["permit_id"] = out[key]
+                    break
+        if out.get("due_at") is None:
+            for key in (
+                "latest_return_time",
+                "return_time",
+                "latest_handover_at",
+                "latest_handover_time",
+                "handover_time",
+                "return_deadline",
+                "handover_deadline",
+                "must_return_at",
+                "required_return_at",
+                "return_by",
+                "return_before",
+                "latest_clear_at",
+                "clear_by",
+                "handover_at",
+                "completion_deadline",
+                "finish_by",
+                "deadline",
+                "due",
+            ):
+                if out.get(key) is not None:
+                    out["due_at"] = out[key]
+                    break
+        return out
+
+    @field_validator("due_at")
+    @classmethod
+    def _tz(cls, v: datetime | None) -> datetime | None:
+        return None if v is None else _aware(v)
+
+    @model_validator(mode="after")
+    def _required(self) -> "SiteWorkStartIn":
+        if not self.edge_id:
+            raise ValueError("edge_id is required")
+        if self.due_at is None:
+            raise ValueError(
+                "due_at/latest_return_at (latest handover time) is required"
+            )
+        return self
+
+
+class SiteWorkReturnIn(BaseModel):
+    expected_version: int | None = Field(default=None, ge=0)
+    registration_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if not out.get("registration_id"):
+            for key in (
+                "site_id",
+                "work_id",
+                "work_registration_id",
+                "site_registration_id",
+                "start_id",
+                "id",
+            ):
+                if out.get(key):
+                    out["registration_id"] = out[key]
+                    break
+        return out
 
 
 # -- finance ----------------------------------------------------------------

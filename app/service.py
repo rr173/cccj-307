@@ -24,6 +24,7 @@ from .engine import (
     evaluate_application,
     fund_remaining,
     interruption_for_closure,
+    interruption_for_site_deadline,
     min_cash_needed,
     permit_units,
     plan_itinerary,
@@ -45,6 +46,7 @@ from .models import (
     Permit,
     Reservation,
     Snapshot,
+    TripLeg,
     Window,
 )
 from .store import (
@@ -61,9 +63,18 @@ from .store import (
     PERMIT_WITHDRAWN,
     RESERVATION_CONFIRMED,
     RESERVATION_RENEWED,
+    SITE_WORK_OVERDUE,
+    SITE_WORK_RETURNED,
+    SITE_WORK_STARTED,
     EventStore,
 )
-from .timeutil import to_iso, utcnow
+from . import timeutil
+from .timeutil import ensure_aware, parse_iso, to_iso
+
+
+def utcnow():
+    """Indirection so tests/freezegun can patch either service or timeutil."""
+    return timeutil.utcnow()
 
 
 class Service:
@@ -72,19 +83,151 @@ class Service:
 
     # -- helpers -----------------------------------------------------------
 
+    def catch_up_overdue(self, now: datetime | None = None) -> Snapshot:
+        """Materialize all site deadlines reached by ``now``.
+
+        Distinct deadlines become distinct events in chronological order. All
+        registrations due at the same instant and all itinerary releases caused
+        by that instant are carried by one complete event. The whole backlog is
+        appended in one store transaction so concurrent readers never observe a
+        half-processed timestamp.
+        """
+        current_time = ensure_aware(now or utcnow())
+        for _attempt in range(20):
+            snap = self.store.replay()
+            events = self._apply_overdue_deadlines(snap, current_time)
+            if not events:
+                return snap
+
+            try:
+                self.store.append_many(events, snap.version)
+            except ConflictError:
+                # A concurrent writer changed head; rebuild the chronological
+                # backlog from its committed state.
+                continue
+            return self.store.replay()
+
+        return self.store.replay()
+
+    def project_overdue(
+        self, at_version: int | None = None, now: datetime | None = None
+    ) -> Snapshot:
+        """In-memory deadline projection for dry runs; appends no events."""
+        if at_version is not None:
+            return self.snapshot(at_version)
+        snap = self.store.replay()
+        self._apply_overdue_deadlines(snap, ensure_aware(now or utcnow()))
+        return snap
+
+    @staticmethod
+    def _apply_overdue_deadlines(
+        snap: Snapshot, current_time: datetime
+    ) -> list[tuple[str, dict[str, Any], datetime]]:
+        pending = [
+            site
+            for site in snap.site_works.values()
+            if site.returned_at is None
+            and site.overdue_at is None
+            and site.due_at <= current_time
+        ]
+        if not pending:
+            return []
+
+        base_version = snap.version
+        deadlines = sorted({site.due_at for site in pending})
+        events: list[tuple[str, dict[str, Any], datetime]] = []
+
+        for offset, deadline in enumerate(deadlines, start=1):
+            due_sites = [
+                site
+                for site in snap.site_works.values()
+                if site.returned_at is None
+                and site.overdue_at is None
+                and site.due_at == deadline
+            ]
+            if not due_sites:
+                continue
+            site_by_edge = {site.edge_id: site for site in due_sites}
+            interruptions: list[dict[str, Any]] = []
+
+            for reservation in sorted(
+                snap.reservations.values(), key=lambda r: r.reservation_id
+            ):
+                action = interruption_for_site_deadline(
+                    reservation, site_by_edge, deadline
+                )
+                if action is None:
+                    continue
+                interruptions.append(action)
+                # Apply the same prefix truncation to the in-memory replay so a
+                # later deadline checks the still-retained legs.
+                reservation.status = "interrupted"
+                reservation.interrupted_at = deadline
+                reservation.interruption_reason = "site_overdue"
+                reservation.interruption_source_type = "site_work"
+                reservation.interruption_source_id = action.get("registration_id")
+                reservation.stop_node = action["stop_node"]
+                reservation.stop_arrival = action["stop_arrival"]
+                reservation.legs = [
+                    _domain_leg_from_payload(leg)
+                    for leg in action["kept_legs"]
+                ]
+
+            persisted_interruptions = [
+                {
+                    **item,
+                    "stop_arrival": to_iso(item["stop_arrival"]),
+                }
+                for item in interruptions
+            ]
+            events.append(
+                (
+                    SITE_WORK_OVERDUE,
+                    {
+                        "deadline": to_iso(deadline),
+                        "processed_at": to_iso(current_time),
+                        "overdues": [
+                            {
+                                "registration_id": site.registration_id,
+                                "permit_id": site.permit_id,
+                                "edge_id": site.edge_id,
+                                "due_at": to_iso(site.due_at),
+                            }
+                            for site in due_sites
+                        ],
+                        "interruptions": persisted_interruptions,
+                    },
+                    deadline,
+                )
+            )
+            overdue_version = base_version + offset
+            for site in due_sites:
+                site.status = "overdue"
+                site.overdue_at = deadline
+                site.overdue_version = overdue_version
+        return events
+
+    def current_head(self) -> int:
+        # Keep the common no-site path O(1), matching the old head endpoint.
+        if not self.store.has_event_type(SITE_WORK_STARTED):
+            return self.store.head_version()
+        return self.catch_up_overdue().version
+
     def snapshot(self, at_version: int | None = None) -> Snapshot:
+        if at_version is None:
+            return self.catch_up_overdue()
         snap = self.store.replay(at_version)
         if at_version is not None and at_version > snap.version:
             raise DomainError(f"version {at_version} does not exist (head={snap.version})")
         return snap
 
     def _head_snapshot_for_write(self, expected_version: int) -> Snapshot:
-        """Load the current head and verify an optimistic-concurrency base.
+        """Load current head after deterministic time-based catch-up.
 
         The business rule is always evaluated against the head snapshot; the
         final append re-checks the version inside its own IMMEDIATE transaction.
         """
-        snap = self.store.replay()
+        snap = self.catch_up_overdue()
         if snap.version != expected_version:
             raise ConflictError(expected_version, snap.version)
         return snap
@@ -204,7 +347,10 @@ class Service:
     # -- permits -----------------------------------------------------------
 
     def submit_permit(self, payload, expected_version: int | None) -> dict[str, Any]:
-        snap = self.store.replay()
+        if expected_version is None:
+            snap = self.catch_up_overdue()
+        else:
+            snap = self._head_snapshot_for_write(expected_version)
         self._require_network(snap)
         occupations = self._occupations_to_windows(payload.occupations, snap.network.edges)
 
@@ -222,13 +368,12 @@ class Service:
         return {"version": version, "permit_id": permit_id, "status": "pending"}
 
     def evaluate_permit(self, payload) -> dict[str, Any]:
-        snap = self.snapshot(payload.at_version)
+        processed_at = payload.processed_at or utcnow()
+        snap = self.project_overdue(payload.at_version, processed_at)
         self._require_network(snap)
         occupations = self._occupations_to_windows(payload.occupations, snap.network.edges)
         ev = evaluate_application(snap, occupations)
-        conflicts = reservation_conflicts(
-            snap, occupations, payload.processed_at or utcnow()
-        )
+        conflicts = reservation_conflicts(snap, occupations, processed_at)
         return _evaluation_to_dict(ev, conflicts)
 
     def approve_permit(
@@ -431,6 +576,262 @@ class Service:
             "status": "ended",
         }
 
+    # -- physical site handovers ------------------------------------------
+
+    def start_site_work(
+        self,
+        payload,
+        path_permit_id: str | None = None,
+        expected_version_query: int | None = None,
+    ) -> dict[str, Any]:
+        body_expected = getattr(payload, "expected_version", None)
+        expected_version = (
+            body_expected if body_expected is not None else expected_version_query
+        )
+        if expected_version is None:
+            snap = self.catch_up_overdue()
+            expected_version = snap.version
+        else:
+            snap = self._head_snapshot_for_write(expected_version)
+
+        self._require_network(snap)
+        permit_id = path_permit_id or getattr(payload, "permit_id", None)
+        if not permit_id:
+            raise DomainError("permit_id is required")
+        permit = self._get_permit(snap, permit_id)
+        if permit.status != "approved":
+            raise DomainError(
+                f"permit {permit_id} is {permit.status}; only an approved permit can "
+                "support a work-start registration"
+            )
+
+        edge_id = payload.edge_id
+        if edge_id not in snap.network.edges:
+            raise DomainError(f"edge {edge_id} is not part of the network")
+
+        for site in snap.site_works.values():
+            if site.edge_id == edge_id and site.returned_at is None:
+                raise DomainError(
+                    f"edge {edge_id} already has un-returned work registration "
+                    f"{site.registration_id}"
+                )
+
+        # The acceptance instant is deliberately the server clock; clients may
+        # not backfill the actual start time.
+        started_at = utcnow()
+        due_at = ensure_aware(payload.due_at)
+        if due_at <= started_at:
+            raise DomainError("latest return time must be after the server acceptance time")
+
+        windows = permit.active_windows().get(edge_id, [])
+        if not _continuous_coverage(windows, started_at, due_at):
+            raise DomainError(
+                "the approved permit must contain one continuous valid occupation of "
+                f"edge {edge_id} covering [server start, latest return)"
+            )
+
+        registration_id = "site_" + uuid.uuid4().hex[:12]
+        body = {
+            "registration_id": registration_id,
+            "permit_id": permit_id,
+            "edge_id": edge_id,
+            "due_at": to_iso(due_at),
+        }
+        version = self.store.append(
+            SITE_WORK_STARTED,
+            body,
+            expected_version,
+            effective_at=started_at,
+        )
+        site = self.store.replay().site_works[registration_id]
+        return {
+            "version": version,
+            "created": True,
+            "registration_id": registration_id,
+            "site_id": registration_id,
+            "site_registration_id": registration_id,
+            "site_work_registration_id": registration_id,
+            "work_registration_id": registration_id,
+            "work_id": registration_id,
+            "start_registration_id": registration_id,
+            "status": site.status,
+            "state": site.status,
+            "active": site.returned_at is None,
+            "overdue": site.status == "overdue",
+            "returned": site.returned_at is not None,
+            "started_at": to_iso(site.started_at),
+            "actual_started_at": to_iso(site.started_at),
+            "registered_at": to_iso(site.started_at),
+            "due_at": to_iso(site.due_at),
+            "latest_return_at": to_iso(site.due_at),
+            "latest_handover_at": to_iso(site.due_at),
+            "handover_deadline": to_iso(site.due_at),
+            "return_deadline": to_iso(site.due_at),
+            "deadline": to_iso(site.due_at),
+            "site_work": _site_work_to_dict(site, snap.network),
+            "work": _site_work_to_dict(site, snap.network),
+            "work_registration": _site_work_to_dict(site, snap.network),
+            "registration": _site_work_to_dict(site, snap.network),
+        }
+
+    def return_site_work(
+        self,
+        registration_id: str,
+        payload: Any | None = None,
+        expected_version_query: int | None = None,
+    ) -> dict[str, Any]:
+        body_expected = getattr(payload, "expected_version", None)
+        expected_version = (
+            body_expected if body_expected is not None else expected_version_query
+        )
+        if expected_version is None:
+            snap = self.catch_up_overdue()
+            expected_version = snap.version
+        else:
+            snap = self._head_snapshot_for_write(expected_version)
+
+        site = snap.site_works.get(registration_id)
+        if site is None:
+            raise DomainError(f"work registration {registration_id} not found")
+        if site.returned_at is not None:
+            raise DomainError(
+                f"work registration {registration_id} was already returned at "
+                f"{to_iso(site.returned_at)}"
+            )
+
+        # Clearance confirmation is also recorded at server acceptance time.
+        returned_at = utcnow()
+        version = self.store.append(
+            SITE_WORK_RETURNED,
+            {"registration_id": registration_id},
+            expected_version,
+            effective_at=returned_at,
+        )
+        updated = self.store.replay().site_works[registration_id]
+        data = _site_work_to_dict(updated, snap.network)
+        return {
+            "version": version,
+            "registration_id": registration_id,
+            "site_id": registration_id,
+            "work_registration_id": registration_id,
+            "status": "returned",
+            "returned_at": to_iso(returned_at),
+            "cleared_at": to_iso(returned_at),
+            "site_work": data,
+            "work": data,
+            "work_registration": data,
+            "registration": data,
+        }
+
+    def list_site_works(
+        self,
+        at_version: int | None = None,
+        status: str | None = None,
+        edge_id: str | None = None,
+        permit_id: str | None = None,
+    ) -> dict[str, Any]:
+        snap = self.snapshot(at_version)
+        items = sorted(snap.site_works.values(), key=lambda s: s.created_version)
+        if status:
+            status_key = status.lower()
+            if status_key in ("open", "unreturned", "current", "on_site", "occupied"):
+                items = [s for s in items if s.returned_at is None]
+            elif status_key in ("cleared", "handed_back", "handover", "completed"):
+                items = [s for s in items if s.returned_at is not None]
+            elif status_key == "started":
+                items = [s for s in items if s.status in ("active", "overdue")]
+            else:
+                items = [s for s in items if s.status == status_key]
+        if edge_id:
+            items = [s for s in items if s.edge_id == edge_id]
+        if permit_id:
+            items = [s for s in items if s.permit_id == permit_id]
+        data = [_site_work_to_dict(s, snap.network) for s in items]
+        return {
+            "version": snap.version,
+            "site_works": data,
+            "work_registrations": data,
+            "work_records": data,
+            "works": data,
+            "registrations": data,
+            "sites": data,
+        }
+
+    def get_site_work(
+        self, registration_id: str, at_version: int | None = None
+    ) -> dict[str, Any]:
+        snap = self.snapshot(at_version)
+        site = snap.site_works.get(registration_id)
+        if site is None:
+            raise DomainError(f"work registration {registration_id} not found")
+        data = _site_work_to_dict(site, snap.network)
+        return {
+            "version": snap.version,
+            "site_work": data,
+            "work_registration": data,
+            "work_record": data,
+            "work": data,
+            "registration": data,
+            "site": data,
+        }
+
+    def road_status(
+        self, at_version: int | None = None, as_of: datetime | None = None
+    ) -> dict[str, Any]:
+        snap = self.snapshot(at_version)
+        self._require_network(snap)
+        anchor = as_of or _version_anchor(snap)
+        site_windows = snap.site_windows(overdue_as_of=anchor)
+        site_edges = {
+            edge_id
+            for edge_id, windows in site_windows.items()
+            if any(w.start <= anchor < w.end for w in windows)
+        }
+        closure_edges = {
+            c.edge_id
+            for c in snap.closures.values()
+            if c.start <= anchor and (c.end is None or anchor < c.end)
+        }
+        permit_edges = set()
+        for p in snap.approved_permits():
+            for edge_id, windows in p.active_windows().items():
+                if any(w.start <= anchor < w.end for w in windows):
+                    permit_edges.add(edge_id)
+
+        edge_rows = []
+        for edge_id, (u, v) in sorted(snap.network.edges.items()):
+            reasons = []
+            if edge_id in closure_edges:
+                reasons.append("emergency_closure")
+            if edge_id in site_edges:
+                reasons.append("site_occupation")
+            if edge_id in permit_edges:
+                reasons.append("permit_occupation")
+            edge_rows.append(
+                {
+                    "edge_id": edge_id,
+                    "from_node": u,
+                    "to_node": v,
+                    "blocked": bool(reasons),
+                    "passable": not reasons,
+                    "reasons": reasons,
+                    "emergency_closure": edge_id in closure_edges,
+                    "site_occupied": edge_id in site_edges,
+                    "permit_occupied": edge_id in permit_edges,
+                }
+            )
+        return {
+            "version": snap.version,
+            "as_of": to_iso(anchor),
+            "roads": edge_rows,
+            "edges": edge_rows,
+            "blocked_edges": sorted(closure_edges | site_edges | permit_edges),
+            "closed_edges": sorted(closure_edges | site_edges | permit_edges),
+            "site_edges": sorted(site_edges),
+            "closure_edges": sorted(closure_edges),
+            "permit_edges": sorted(permit_edges),
+        }
+
     # -- rescue-vehicle reservations --------------------------------------
 
     def _require_reservable(self, snap: Snapshot, action: str) -> Network:
@@ -461,14 +862,18 @@ class Service:
             destination,
             not_before,
             latest_arrival,
-            travel_blockers(snap, exclude_vehicle=exclude_vehicle),
+            travel_blockers(
+                snap,
+                exclude_vehicle=exclude_vehicle,
+                as_of=requested_at,
+            ),
         )
 
     def plan_reservation(self, payload) -> dict[str, Any]:
-        """Dry run: earliest itinerary, without creating a reservation."""
-        snap = self.snapshot(payload.at_version)
-        network = self._require_reservable(snap, "reservation planning")
+        """Dry run: earliest itinerary, without creating events."""
         requested_at = payload.requested_at or utcnow()
+        snap = self.project_overdue(payload.at_version, requested_at)
+        network = self._require_reservable(snap, "reservation planning")
         itinerary = self._plan(
             snap,
             network,
@@ -961,16 +1366,35 @@ class Service:
         for c in snap.closures.values():
             if c.start <= anchor and (c.end is None or anchor < c.end):
                 closure_edges.add(c.edge_id)
+        site_edges: set[str] = set()
+        for edge_id, windows in snap.site_windows(overdue_as_of=anchor).items():
+            if any(w.start <= anchor < w.end for w in windows):
+                site_edges.add(edge_id)
         permit_edges: set[str] = set()
         for p in snap.approved_permits():
             for edge_id, windows in p.active_windows().items():
                 if any(w.start <= anchor < w.end for w in windows):
                     permit_edges.add(edge_id)
-        bad = blocked_entries(snap.network, frozenset(closure_edges | permit_edges))
+        bad = blocked_entries(
+            snap.network, frozenset(closure_edges | site_edges | permit_edges)
+        )
+        active_sites = [
+            _site_work_to_dict(s, snap.network)
+            for s in sorted(snap.site_works.values(), key=lambda x: x.created_version)
+            if s.edge_id in site_edges
+        ]
+        all_blocked = sorted(closure_edges | site_edges | permit_edges)
         return {
             "version": snap.version,
             "as_of": to_iso(anchor),
-            "blocked_edges": sorted(closure_edges | permit_edges),
+            "blocked_edges": all_blocked,
+            "closed_edges": all_blocked,
+            "impassable_edges": all_blocked,
+            "closure_edges": sorted(closure_edges),
+            "site_edges": sorted(site_edges),
+            "site_work_edges": sorted(site_edges),
+            "permit_edges": sorted(permit_edges),
+            "active_site_registrations": active_sites,
             "blocked_entries": [
                 {
                     "zone_id": b.zone_id,
@@ -998,6 +1422,102 @@ def _version_anchor(snap: Snapshot) -> datetime:
     is used.
     """
     return snap.anchor if snap.anchor is not None else utcnow()
+
+
+def _continuous_coverage(
+    windows: list[Window], start: datetime, end: datetime
+) -> bool:
+    """Whether merged/touching windows continuously cover ``[start, end]``."""
+    if not windows or end <= start:
+        return False
+    ordered = sorted(windows, key=lambda w: (w.start, w.end))
+    merged: list[Window] = []
+    for window in ordered:
+        if not merged or window.start > merged[-1].end:
+            merged.append(window)
+        elif window.end > merged[-1].end:
+            merged[-1] = Window(merged[-1].start, window.end)
+    return any(w.start <= start and end <= w.end for w in merged)
+
+
+def _site_work_to_dict(site, network: Network | None = None) -> dict[str, Any]:
+    from_node = to_node = None
+    if network is not None and site.edge_id in network.edges:
+        from_node, to_node = network.edges[site.edge_id]
+    if site.returned_at is not None:
+        block_end = to_iso(site.returned_at)
+        closed_from = None
+    elif site.overdue_at is not None:
+        block_end = None
+        closed_from = to_iso(site.overdue_at)
+    else:
+        block_end = to_iso(site.due_at)
+        closed_from = None
+    return {
+        "registration_id": site.registration_id,
+        "id": site.registration_id,
+        "site_id": site.registration_id,
+        "site_registration_id": site.registration_id,
+        "site_work_registration_id": site.registration_id,
+        "start_registration_id": site.registration_id,
+        "work_start_registration_id": site.registration_id,
+        "work_id": site.registration_id,
+        "work_registration_id": site.registration_id,
+        "work_record_id": site.registration_id,
+        "work_start_id": site.registration_id,
+        "start_id": site.registration_id,
+        "record_id": site.registration_id,
+        "handover_id": site.registration_id,
+        "permit_id": site.permit_id,
+        "edge_id": site.edge_id,
+        "from_node": from_node,
+        "to_node": to_node,
+        # active means not yet returned; status narrows this to overdue.
+        "status": site.status,
+        "state": site.status,
+        "registration_status": site.status,
+        "active": site.returned_at is None,
+        "on_site": site.returned_at is None,
+        "blocked": site.returned_at is None,
+        "road_blocked": site.returned_at is None,
+        "closed": site.returned_at is None,
+        "returned": site.returned_at is not None,
+        "cleared": site.returned_at is not None,
+        "overdue": site.status == "overdue",
+        "started_at": to_iso(site.started_at),
+        "actual_started_at": to_iso(site.started_at),
+        "actual_start_at": to_iso(site.started_at),
+        "registered_at": to_iso(site.started_at),
+        "created_version": site.created_version,
+        "due_at": to_iso(site.due_at),
+        "latest_return_at": to_iso(site.due_at),
+        "latest_return_time": to_iso(site.due_at),
+        "latest_handover_at": to_iso(site.due_at),
+        "latest_handover_time": to_iso(site.due_at),
+        "handover_deadline": to_iso(site.due_at),
+        "return_deadline_at": to_iso(site.due_at),
+        "return_deadline": to_iso(site.due_at),
+        "deadline": to_iso(site.due_at),
+        "overdue_at": None if site.overdue_at is None else to_iso(site.overdue_at),
+        "overdue_since": closed_from,
+        "closed_from": closed_from,
+        "overdue_version": site.overdue_version,
+        "returned_at": None if site.returned_at is None else to_iso(site.returned_at),
+        "actual_returned_at": None
+        if site.returned_at is None
+        else to_iso(site.returned_at),
+        "actual_return_at": None
+        if site.returned_at is None
+        else to_iso(site.returned_at),
+        "confirmed_return_at": None
+        if site.returned_at is None
+        else to_iso(site.returned_at),
+        "handover_at": None if site.returned_at is None else to_iso(site.returned_at),
+        "cleared_at": None if site.returned_at is None else to_iso(site.returned_at),
+        "returned_version": site.returned_version,
+        "block_window": {"start": to_iso(site.started_at), "end": block_end},
+        "interruptions": list(site.interruptions),
+    }
 
 
 def _evaluation_to_dict(
@@ -1048,6 +1568,16 @@ def _leg_to_payload(leg) -> dict[str, Any]:
     }
 
 
+def _domain_leg_from_payload(leg: dict[str, Any]) -> TripLeg:
+    return TripLeg(
+        edge_id=leg["edge_id"],
+        from_node=leg["from_node"],
+        to_node=leg["to_node"],
+        enter_at=parse_iso(leg["enter_at"]),
+        exit_at=parse_iso(leg["exit_at"]),
+    )
+
+
 def _itinerary_to_dict(itinerary) -> dict[str, Any]:
     return {
         "feasible": itinerary.feasible,
@@ -1078,6 +1608,15 @@ def _reservation_to_dict(reservation: Reservation) -> dict[str, Any]:
         "interrupted_at": None
         if reservation.interrupted_at is None
         else to_iso(reservation.interrupted_at),
+        "interruption_reason": reservation.interruption_reason,
+        "interruption_type": reservation.interruption_reason,
+        "interruption_source_type": reservation.interruption_source_type,
+        "interruption_source_id": reservation.interruption_source_id,
+        "site_registration_id": (
+            reservation.interruption_source_id
+            if reservation.interruption_source_type == "site_work"
+            else None
+        ),
         "stop_node": reservation.stop_node,
         "stop_arrival": None
         if reservation.stop_arrival is None
@@ -1103,6 +1642,7 @@ def _coordination_to_dict(report: CoordinationReport, snap: Snapshot) -> dict[st
             "accepted_exits": list(r.exits),
             "cause": r.cause,
             "blocking_closures": r.blocking_closures,
+            "blocking_sites": getattr(r, "blocking_sites", []),
             "blocking_permits": r.blocking_permits,
             "restoring_permits": r.restoring_permits,
         }

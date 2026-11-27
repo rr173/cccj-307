@@ -56,7 +56,79 @@
   当时的行程与状态（如中断前的完整行程），重启后由事件重放继续调度。
 - 纯路网计算，不接车辆定位或地图服务。
 
-### 预约接口
+## 施工现场交还管理
+
+许可窗口结束只表示许可时间结束，**不证明现场已经清场**。值班员须在实际开工时登记现场占用，
+并在清场后按登记号确认交还。
+
+### 业务规则
+
+1. **开工登记**：`POST /api/v1/site-works`（兼容 `/api/v1/work-registrations`、
+   `/api/v1/site-registrations` 等别名）必须携带已批准 `permit_id`、有向 `edge_id` 与
+   `due_at`（也接受 `latest_return_at` / `return_deadline`）。服务端以受理时刻作为
+   `started_at`，不接受客户端补填开工时刻；`[started_at, due_at)` 必须由该许可在该边上的
+   一段连续有效占用覆盖。
+2. **同边唯一未交还**：同一有向路段同时只能有一笔 `returned_at == null` 的开工登记；逾期
+   未交还仍算未交还。
+3. **期限前可预测通行**：未到 `due_at` 时，现场占用窗口为 `[started_at, due_at)`，因此
+   整分钟进入、恰在 `due_at` 开始的后续行程可按预计交还时刻规划。
+4. **逾期自动封闭并原子放车**：当前查询或新办理到达服务端时，会先按服务端时钟补齐所有已到
+   期但未处理的期限，无需值班员再点“处理”。每个不同期限产生一个事件/版本；同一期限的全部
+   现场、道路状态和车辆释放放在同一个事件中。停机错过多个期限时，按期限从早到晚重放，结果与
+   当时逐笔处理一致。
+5. **释放边界**：对每趟 `confirmed` 或先前 `interrupted` 的预约，找到当前保留行程中第一段
+   `enter_at >= due_at` 且驶入逾期现场路段的腿，释放该段及其后全部当前腿。`enter_at == due_at`
+   也释放；`enter_at < due_at` 的已进入路段保留。首段即被释放时，停靠点为当前行程起点
+   （普通预约即原起点，续订行程可能是前次停靠点），可续订时刻为 `due_at`。
+6. **清场不恢复行程**：`POST /api/v1/site-works/{registration_id}/return`
+   （兼容 `/handover`、`/clear`）以服务端受理时刻登记交还。交还只结束这笔现场占用；已释放
+   行程不会自动恢复，仍按既有续订规则办理。原许可窗口、其他许可/预约和紧急封闭仍照常生效，
+   财务计费单位也不因现场开工/交还登记而改变。
+7. **撤回、到期、解封均不等于清场**：许可撤回或许可窗口结束只改变许可占用；紧急封路解封只
+   改变该紧急封闭。只要现场登记未确认交还，现场窗口在逾期后仍无界封闭。
+8. **完整版本与历史**：逾期事件同时保存现场状态和每趟车的 `kept_legs` /
+   `released_legs` / 停靠点。道路封闭边、受影响预约和现场状态在同一版本一致；旧的
+   `at_version` 仍重放出当时记录，不会被后来的清场改写。
+
+### 现场接口
+
+| 方法 & 路径 | 说明 |
+| --- | --- |
+| `POST /api/v1/site-works` | 凭已批准许可登记实际开工与最迟交还时刻 |
+| `POST /api/v1/site-works/{registration_id}/return` | 清场后按登记号确认交还（`/handover`、`/clear` 为别名） |
+| `GET  /api/v1/site-works` | 现场登记列表；支持 `at_version/status/edge_id/permit_id` |
+| `GET  /api/v1/site-works/{registration_id}` | 单笔现场状态（可查历史版本） |
+| `GET  /api/v1/site/status` 或 `/api/v1/site-status` | 现场状态查询；带 `registration_id` 时查单笔 |
+| `GET  /api/v1/roads/status` | 每条有向边的道路状态与封闭原因 |
+| `GET  /api/v1/status/blocked` | 原有受阻入口接口，现同时返回 `site_edges` |
+
+### 使用示例（curl）
+
+```bash
+BASE=http://127.0.0.1:8000
+head() { curl -sS "$BASE/api/v1/versions/head" | python3 -c 'import sys,json;print(json.load(sys.stdin)["head_version"])'; }
+
+# 1) 值班员登记 e3 实际开工，最迟交还时刻
+curl -sS -X POST "$BASE/api/v1/site-works" -H 'Content-Type: application/json' -d '{
+  "expected_version": '"$(head)"',
+  "permit_id": "permit_ab12",
+  "edge_id": "e3",
+  "due_at": "2026-12-01T08:10:00Z"}'
+
+# 2) 停机后恢复：任意当前查询/办理都会自动补齐逾期；head 会前进到完整版本
+curl -sS "$BASE/api/v1/site/status"
+
+# 3) 查看某笔登记和被释放行程
+curl -sS "$BASE/api/v1/site-works/site_xxx"
+curl -sS "$BASE/api/v1/reservations/reservation_yyy"
+
+# 4) 现场清场，按登记号确认交还；已释放行程仍需调度员续订
+curl -sS -X POST "$BASE/api/v1/site-works/site_xxx/return" \
+  -H 'Content-Type: application/json' \
+  -d '{"expected_version": '"$(head)"'}'
+```
+
+## 抢修车预约接口
 
 | 方法 & 路径 | 说明 |
 | --- | --- |
@@ -325,6 +397,10 @@ bash scripts/smoke.sh            # 需要先启动服务器
 | `POST /api/v1/permits/{id}/withdraw` | 撤回，只截断未来占用 |
 | `POST /api/v1/closures` | 紧急封闭（绕过审批规则，仍做版本校验） |
 | `POST /api/v1/closures/{id}/reopen` | 解除封闭，登记生效时刻 |
+| `POST /api/v1/site-works` | 凭已批准许可登记实际开工与最迟交还时刻 |
+| `POST /api/v1/site-works/{id}/return` | 清场后按开工登记号确认交还 |
+| `GET  /api/v1/site-works` / `/{id}` / `/api/v1/site/status` | 现场占用、逾期与交还状态（可查历史版本） |
+| `GET  /api/v1/roads/status` | 有向道路通行/封闭状态及原因 |
 | `GET  /api/v1/coordination?at_version=&as_of=` | 协调/不可避免/联合撤除分类 |
 | `GET  /api/v1/status/blocked?at_version=&as_of=` | 某时刻受阻入口与封闭边 |
 | `GET  /api/v1/permits` / `/{id}` / `/closures` | 状态与历史版本查询 |

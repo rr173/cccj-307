@@ -163,6 +163,10 @@ class Reservation:
     interrupted_at: datetime | None = None
     stop_node: str | None = None
     stop_arrival: datetime | None = None
+    #: optional cause/source metadata for the latest interruption
+    interruption_reason: str | None = None
+    interruption_source_type: str | None = None
+    interruption_source_id: str | None = None
     #: legs cut by the closure that interrupted this trip (kept for audit)
     released_legs: list[TripLeg] = field(default_factory=list)
 
@@ -183,6 +187,43 @@ class Closure:
 
 
 @dataclass
+class SiteWork:
+    """An officer-registered physical occupation of one directed edge.
+
+    The permit's printed end time is not proof that the site has been cleared.
+    A registration therefore blocks from its server-recorded start until the
+    promised return deadline. If that deadline passes without a return
+    confirmation, the block becomes open-ended until clearance is recorded.
+    """
+
+    registration_id: str
+    permit_id: str
+    edge_id: str
+    started_at: datetime
+    due_at: datetime
+    created_version: int
+    #: active | overdue | returned
+    status: str = "active"
+    overdue_at: datetime | None = None
+    overdue_version: int | None = None
+    returned_at: datetime | None = None
+    returned_version: int | None = None
+    #: interruption summaries carried by the overdue version for this site
+    interruptions: list[dict] = field(default_factory=list)
+
+    @property
+    def returned(self) -> bool:
+        return self.returned_at is not None
+
+    def window_end(self) -> datetime:
+        if self.returned_at is not None:
+            return self.returned_at
+        if self.overdue_at is not None:
+            return OPEN_END
+        return self.due_at
+
+
+@dataclass
 class Snapshot:
     """Materialized world state at version ``version``."""
 
@@ -191,6 +232,7 @@ class Snapshot:
     permits: dict[str, Permit] = field(default_factory=dict)
     closures: dict[str, Closure] = field(default_factory=dict)
     reservations: dict[str, Reservation] = field(default_factory=dict)
+    site_works: dict[str, "SiteWork"] = field(default_factory=dict)
     # -- finance -----------------------------------------------------------
     #: one-time per-edge daily rate (same positive integer for every road)
     daily_rate: int | None = None
@@ -234,6 +276,37 @@ class Snapshot:
                     clipped = w.clip(w.start, horizon_end)
                     if clipped is not None:
                         out.setdefault(edge_id, []).append(clipped)
+        return out
+
+    def site_windows(
+        self,
+        horizon_end: datetime | None = None,
+        overdue_as_of: datetime | None = None,
+    ) -> dict[str, list[Window]]:
+        """Physical site-occupation windows.
+
+        A still-active registration is bounded by its promised return deadline.
+        When ``overdue_as_of`` is supplied, deadlines reached at that judgment
+        instant are treated as open-ended even if the lazy overdue event has
+        not yet been replayed in this particular snapshot/version.
+        """
+        out: dict[str, list[Window]] = {}
+        for site in self.site_works.values():
+            end = site.window_end()
+            if (
+                site.returned_at is None
+                and site.overdue_at is None
+                and overdue_as_of is not None
+                and site.due_at <= overdue_as_of
+            ):
+                end = OPEN_END
+            window = Window(site.started_at, end)
+            if horizon_end is not None:
+                clipped = window.clip(window.start, horizon_end)
+                if clipped is None:
+                    continue
+                window = clipped
+            out.setdefault(site.edge_id, []).append(window)
         return out
 
 

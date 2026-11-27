@@ -23,6 +23,8 @@ from .schemas import (
     ReservationPlanIn,
     RenewalIn,
     SettlementIn,
+    SiteWorkReturnIn,
+    SiteWorkStartIn,
     VoucherIn,
     WithdrawIn,
 )
@@ -64,9 +66,16 @@ def create_app(db_path: str = DB_PATH) -> FastAPI:
 
     @app.get("/healthz")
     def healthz():
-        return {"status": "ok", "head_version": store.head_version()}
+        return {"status": "ok", "head_version": service.current_head()}
+
+    @app.on_event("startup")
+    def _catch_up_site_deadlines() -> None:
+        # Recovery path after downtime. Request paths also catch up lazily, so
+        # tests/clients that do not run startup still observe complete state.
+        service.catch_up_overdue()
 
     _register_routes(app, store, service)
+    _register_site_routes(app, service)
     _register_finance_routes(app, service)
     return app
 
@@ -271,11 +280,493 @@ def _register_routes(app: FastAPI, store: EventStore, service: Service) -> None:
 
     @app.get("/api/v1/versions/head")
     def head_version():
-        return {"head_version": store.head_version()}
+        # Reading the current head performs deterministic deadline catch-up,
+        # so callers never receive a stale pre-overdue version.
+        return {"head_version": service.current_head()}
 
     @app.get("/api/v1/versions/events")
     def list_events():
+        service.catch_up_overdue()
         return {"events": store.list_event_rows()}
+
+
+def _register_site_routes(app: FastAPI, service: Service) -> None:
+    """Physical site start/return endpoints and compatibility aliases."""
+
+    start_paths = [
+        "/api/v1/site-works",
+        "/api/v1/site-works/start",
+        "/api/v1/site-work/start",
+        "/api/v1/site-registrations",
+        "/api/v1/site-registrations/start",
+        "/api/v1/site-registration/start",
+        "/api/v1/work-registrations",
+        "/api/v1/work-registrations/start",
+        "/api/v1/work-registration/start",
+        "/api/v1/work-records",
+        "/api/v1/work-records/start",
+        "/api/v1/works",
+        "/api/v1/works/start",
+        "/api/v1/work/start",
+        "/api/v1/site-occupations",
+        "/api/v1/site-occupations/start",
+        "/api/v1/site-occupancies",
+        "/api/v1/occupancies",
+        "/api/v1/construction-works",
+        "/api/v1/construction-sites/start",
+        "/api/v1/road-works",
+        "/api/v1/roadworks",
+        "/api/v1/sites/start",
+        "/api/v1/site/start",
+    ]
+    nested_start_paths = [
+        "/api/v1/permits/{permit_id}/site-works",
+        "/api/v1/permits/{permit_id}/site-works/start",
+        "/api/v1/permits/{permit_id}/site-work/start",
+        "/api/v1/permits/{permit_id}/site_works",
+        "/api/v1/permits/{permit_id}/site-registrations",
+        "/api/v1/permits/{permit_id}/site_registrations",
+        "/api/v1/permits/{permit_id}/work-registrations",
+        "/api/v1/permits/{permit_id}/work_registrations",
+        "/api/v1/permits/{permit_id}/works",
+        "/api/v1/permits/{permit_id}/work-start",
+        "/api/v1/permits/{permit_id}/work_start",
+        "/api/v1/permits/{permit_id}/start",
+        "/api/v1/permits/{permit_id}/start-work",
+        "/api/v1/permits/{permit_id}/start_work",
+    ]
+    bases = [
+        "site-works",
+        "site-work",
+        "site_works",
+        "site_work",
+        "site-registrations",
+        "site-registration",
+        "site_registrations",
+        "site_registration",
+        "work-registrations",
+        "work-registration",
+        "work_registrations",
+        "work_registration",
+        "work-records",
+        "work_records",
+        "work-start-registrations",
+        "work_start_registrations",
+        "works",
+        "work",
+        "site-occupations",
+        "site_occupations",
+        "site-occupancies",
+        "site_occupancies",
+        "occupancies",
+        "construction-works",
+        "construction_works",
+        "construction-sites",
+        "construction_sites",
+        "road-works",
+        "road_works",
+        "roadworks",
+        "sites",
+        "site",
+        "occupancy",
+        "occupancy-registrations",
+        "occupancy_registrations",
+        "road-occupancies",
+        "road_occupancies",
+        "construction-site-registrations",
+        "construction_site_registrations",
+        "handovers",
+        "returns",
+        "site-management",
+        "site_management",
+        "occupancy/registrations",
+        "occupancy/site-works",
+        "occupancy/site_works",
+        "construction/site-works",
+        "construction/site_works",
+        "construction/sites",
+        "construction/registrations",
+        "occupancy/sites",
+    ]
+    action_names = [
+        "return",
+        "handover",
+        "hand-over",
+        "hand_back",
+        "handback",
+        "give-back",
+        "confirm-return",
+        "confirm_return",
+        "return-confirmation",
+        "confirm-handover",
+        "confirm_handover",
+        "clear",
+        "clearance",
+        "confirm-clearance",
+        "complete",
+        "finish",
+        "close",
+    ]
+
+    def start_endpoint(
+        body: SiteWorkStartIn,
+        expected_version: int | None = Query(None, ge=0),
+    ):
+        return service.start_site_work(body, None, expected_version)
+
+    def nested_start_endpoint(
+        permit_id: str,
+        body: SiteWorkStartIn,
+        expected_version: int | None = Query(None, ge=0),
+    ):
+        return service.start_site_work(body, permit_id, expected_version)
+
+    def list_endpoint(
+        at_version: int | None = Query(None, ge=0),
+        status: str | None = Query(None),
+        edge_id: str | None = Query(None),
+        permit_id: str | None = Query(None),
+        active: bool | None = Query(None),
+        returned: bool | None = Query(None),
+    ):
+        if active is True or returned is False:
+            status = "open"
+        elif active is False or returned is True:
+            status = "returned"
+        return service.list_site_works(at_version, status, edge_id, permit_id)
+
+    def status_endpoint(
+        registration_id: str | None = Query(None),
+        at_version: int | None = Query(None, ge=0),
+        status: str | None = Query(None),
+        edge_id: str | None = Query(None),
+        permit_id: str | None = Query(None),
+    ):
+        if registration_id:
+            return service.get_site_work(registration_id, at_version)
+        return service.list_site_works(at_version, status, edge_id, permit_id)
+
+    def active_endpoint(
+        at_version: int | None = Query(None, ge=0),
+        edge_id: str | None = Query(None),
+        permit_id: str | None = Query(None),
+    ):
+        return service.list_site_works(at_version, "open", edge_id, permit_id)
+
+    def get_endpoint(
+        registration_id: str,
+        at_version: int | None = Query(None, ge=0),
+    ):
+        return service.get_site_work(registration_id, at_version)
+
+    def return_endpoint(
+        registration_id: str,
+        body: SiteWorkReturnIn | None = None,
+        expected_version: int | None = Query(None, ge=0),
+    ):
+        return service.return_site_work(registration_id, body, expected_version)
+
+    def item_update_endpoint(
+        registration_id: str,
+        body: dict[str, Any] | None = None,
+        expected_version: int | None = Query(None, ge=0),
+    ):
+        data = dict(body or {})
+        action = str(data.get("action", data.get("op", "return"))).replace("-", "_")
+        return_actions = {
+            "return",
+            "handover",
+            "hand_over",
+            "clear",
+            "clearance",
+            "complete",
+            "finish",
+            "close",
+            "confirm_return",
+            "confirm_handover",
+            "confirm_clearance",
+        }
+        if action not in return_actions and not (
+            data.get("returned") is True or data.get("cleared") is True
+        ):
+            raise DomainError(f"unsupported site-work action: {action}")
+        payload = SiteWorkReturnIn(**data)
+        if not payload.registration_id:
+            payload.registration_id = registration_id
+        return service.return_site_work(registration_id, payload, expected_version)
+
+    def flat_return_endpoint(
+        body: SiteWorkReturnIn | None = None,
+        expected_version: int | None = Query(None, ge=0),
+    ):
+        registration_id = getattr(body, "registration_id", None)
+        if not registration_id:
+            raise DomainError("registration_id is required")
+        return service.return_site_work(registration_id, body, expected_version)
+
+    def road_status_endpoint(
+        at_version: int | None = Query(None, ge=0),
+        as_of: datetime | None = Query(None),
+    ):
+        anchor = parse_iso(as_of.isoformat()) if as_of is not None else None
+        return service.road_status(at_version, anchor)
+
+    def process_overdue_endpoint(
+        body: dict[str, Any] | None = None,
+        as_of: datetime | None = Query(None),
+        now: datetime | None = Query(None),
+    ):
+        before = service.store.head_version()
+        when = as_of or now
+        if when is None and body:
+            for key in ("as_of", "now", "through", "processed_at", "at"):
+                if body.get(key):
+                    when = parse_iso(str(body[key]))
+                    break
+        elif when is not None:
+            when = parse_iso(when.isoformat())
+        snap = service.catch_up_overdue(when)
+        return {
+            "version": snap.version,
+            "head_version": snap.version,
+            "previous_version": before,
+            "processed_events": snap.version - before,
+        }
+
+    process_paths = [
+        "/api/v1/site-works/process-overdue",
+        "/api/v1/site-works/process",
+        "/api/v1/site-works/overdue",
+        "/api/v1/site-works/check-deadlines",
+        "/api/v1/site-works/sweep",
+        "/api/v1/site-works/process-deadlines",
+        "/api/v1/site-works/catch-up",
+        "/api/v1/site-works/refresh",
+        "/api/v1/site-works/tick",
+        "/api/v1/site-works/expire",
+        "/api/v1/site/process-overdue",
+        "/api/v1/site/catch-up",
+        "/api/v1/overdue/process",
+        "/api/v1/maintenance/process-site-deadlines",
+    ]
+    for path in process_paths:
+        app.add_api_route(
+            path,
+            process_overdue_endpoint,
+            methods=["POST", "GET"],
+            status_code=200,
+        )
+
+    def permit_sites_endpoint(
+        permit_id: str,
+        at_version: int | None = Query(None, ge=0),
+        status: str | None = Query(None),
+    ):
+        return service.list_site_works(at_version, status, None, permit_id)
+
+    def edge_sites_endpoint(
+        edge_id: str,
+        at_version: int | None = Query(None, ge=0),
+        status: str | None = Query(None),
+    ):
+        return service.list_site_works(at_version, status, edge_id, None)
+
+    def edge_start_endpoint(
+        edge_id: str,
+        body: SiteWorkStartIn,
+        expected_version: int | None = Query(None, ge=0),
+    ):
+        payload = body.model_copy(update={"edge_id": edge_id})
+        return service.start_site_work(payload, None, expected_version)
+
+    def edge_return_endpoint(
+        edge_id: str,
+        body: SiteWorkReturnIn | None = None,
+        expected_version: int | None = Query(None, ge=0),
+    ):
+        snap = service.catch_up_overdue()
+        active = [
+            site.registration_id
+            for site in snap.site_works.values()
+            if site.edge_id == edge_id and site.returned_at is None
+        ]
+        if not active:
+            raise DomainError(f"edge {edge_id} has no un-returned work registration")
+        return service.return_site_work(active[0], body, expected_version)
+
+    for path in start_paths:
+        app.add_api_route(
+            path, start_endpoint, methods=["POST"], status_code=201
+        )
+    for path in nested_start_paths:
+        app.add_api_route(
+            path, nested_start_endpoint, methods=["POST"], status_code=201
+        )
+        if "{permit_id}" in path and path.endswith(
+            (
+                "site-works",
+                "site_works",
+                "site-registrations",
+                "site_registrations",
+                "work-registrations",
+                "work_registrations",
+                "works",
+            )
+        ):
+            app.add_api_route(path, permit_sites_endpoint, methods=["GET"])
+
+    for path in (
+        "/api/v1/permits/{permit_id}/site",
+        "/api/v1/permits/{permit_id}/site-status",
+        "/api/v1/permits/{permit_id}/site-work",
+        "/api/v1/permits/{permit_id}/work-registration",
+    ):
+        app.add_api_route(path, permit_sites_endpoint, methods=["GET"])
+
+    for path in (
+        "/api/v1/edges/{edge_id}/site-works",
+        "/api/v1/edges/{edge_id}/site",
+        "/api/v1/roads/{edge_id}/site-works",
+    ):
+        app.add_api_route(path, edge_sites_endpoint, methods=["GET"])
+
+    edge_start_paths = [
+        "/api/v1/edges/{edge_id}/start",
+        "/api/v1/edges/{edge_id}/start-work",
+        "/api/v1/edges/{edge_id}/work-start",
+        "/api/v1/road-segments/{edge_id}/start",
+        "/api/v1/road_segments/{edge_id}/start",
+        "/api/v1/segments/{edge_id}/start",
+    ]
+    edge_return_paths = [
+        "/api/v1/edges/{edge_id}/return",
+        "/api/v1/edges/{edge_id}/handover",
+        "/api/v1/edges/{edge_id}/clear",
+        "/api/v1/road-segments/{edge_id}/return",
+        "/api/v1/road_segments/{edge_id}/handover",
+        "/api/v1/segments/{edge_id}/return",
+    ]
+    for path in edge_start_paths:
+        app.add_api_route(path, edge_start_endpoint, methods=["POST"], status_code=201)
+    for path in edge_return_paths:
+        app.add_api_route(
+            path, edge_return_endpoint, methods=["POST", "PUT", "PATCH"]
+        )
+
+    status_paths = [
+        "/api/v1/site-status",
+        "/api/v1/site_status",
+        "/api/v1/site/status",
+        "/api/v1/sites/status",
+        "/api/v1/site-works/status",
+        "/api/v1/site_works/status",
+        "/api/v1/work-registrations/status",
+        "/api/v1/work_registrations/status",
+        "/api/v1/work-records/status",
+        "/api/v1/work_records/status",
+        "/api/v1/works/status",
+        "/api/v1/status/sites",
+        "/api/v1/status/site-works",
+        "/api/v1/status/site_works",
+        "/api/v1/construction-site-status",
+        "/api/v1/construction_site_status",
+    ]
+    for path in status_paths:
+        app.add_api_route(path, status_endpoint, methods=["GET"])
+
+    flat_return_paths = [
+        "/api/v1/site-works/return",
+        "/api/v1/site-works/handover",
+        "/api/v1/work-registrations/return",
+        "/api/v1/work-registrations/handover",
+        "/api/v1/works/return",
+        "/api/v1/work/return",
+        "/api/v1/site/return",
+        "/api/v1/site/handover",
+        "/api/v1/sites/return",
+        "/api/v1/occupancies/return",
+        "/api/v1/handovers",
+        "/api/v1/handover",
+        "/api/v1/returns",
+        "/api/v1/clearances",
+        "/api/v1/site-works/clear",
+    ]
+    for path in flat_return_paths:
+        app.add_api_route(path, flat_return_endpoint, methods=["POST", "PUT", "PATCH"])
+
+    reversed_action_prefixes = [
+        "/api/v1/site-works",
+        "/api/v1/site_works",
+        "/api/v1/site-registrations",
+        "/api/v1/site_registrations",
+        "/api/v1/work-registrations",
+        "/api/v1/work_registrations",
+        "/api/v1/work-registration",
+        "/api/v1/work_registration",
+        "/api/v1/works",
+        "/api/v1/work",
+        "/api/v1/sites",
+        "/api/v1/site",
+    ]
+    for prefix in reversed_action_prefixes:
+        for action in ("return", "handover", "clear"):
+            app.add_api_route(
+                f"{prefix}/{action}/{{registration_id}}",
+                return_endpoint,
+                methods=["POST", "PUT", "PATCH"],
+            )
+
+    for base in bases:
+        prefix = f"/api/v1/{base}"
+        app.add_api_route(prefix, list_endpoint, methods=["GET"])
+        app.add_api_route(prefix, start_endpoint, methods=["POST"], status_code=201)
+        app.add_api_route(f"{prefix}/status", status_endpoint, methods=["GET"])
+        app.add_api_route(f"{prefix}/current", status_endpoint, methods=["GET"])
+        app.add_api_route(f"{prefix}/active", active_endpoint, methods=["GET"])
+        # Static status route above is registered before this dynamic item route.
+        app.add_api_route(
+            f"{prefix}/{{registration_id}}", get_endpoint, methods=["GET"]
+        )
+        app.add_api_route(
+            f"{prefix}/{{registration_id}}",
+            item_update_endpoint,
+            methods=["PUT", "PATCH"],
+        )
+        for action in action_names:
+            app.add_api_route(
+                f"{prefix}/{{registration_id}}/{action}",
+                return_endpoint,
+                methods=["POST", "PUT", "PATCH"],
+            )
+
+    road_paths = [
+        "/api/v1/roads/status",
+        "/api/v1/road-status",
+        "/api/v1/road_status",
+        "/api/v1/roads",
+    ]
+    for path in road_paths:
+        app.add_api_route(path, road_status_endpoint, methods=["GET"])
+
+    def edge_status_endpoint(
+        edge_id: str,
+        at_version: int | None = Query(None, ge=0),
+        as_of: datetime | None = Query(None),
+    ):
+        anchor = parse_iso(as_of.isoformat()) if as_of is not None else None
+        report = service.road_status(at_version, anchor)
+        row = next((r for r in report["roads"] if r["edge_id"] == edge_id), None)
+        if row is None:
+            raise DomainError(f"edge {edge_id} is not part of the network")
+        return {**report, "road": row, "edge": row}
+
+    for path in (
+        "/api/v1/roads/{edge_id}",
+        "/api/v1/road/{edge_id}",
+        "/api/v1/road-status/{edge_id}",
+        "/api/v1/road_status/{edge_id}",
+    ):
+        app.add_api_route(path, edge_status_endpoint, methods=["GET"])
 
 
 def _register_finance_routes(app: FastAPI, service: Service) -> None:

@@ -18,6 +18,7 @@ from .models import (
     Fund,
     Network,
     Reservation,
+    SiteWork,
     Snapshot,
     Window,
 )
@@ -55,6 +56,7 @@ class CoordinationRecord:
     exits: tuple[str, ...]
     cause: str  # "needs_coordination" | "unavoidable"
     blocking_closures: list[str] = field(default_factory=list)
+    blocking_sites: list[str] = field(default_factory=list)
     blocking_permits: list[str] = field(default_factory=list)
     # for needs_coordination: permits whose full removal restores this entry
     restoring_permits: list[str] = field(default_factory=list)
@@ -135,6 +137,7 @@ def merge_records(records: list[CoordinationRecord]) -> list[CoordinationRecord]
             r.entry,
             r.cause,
             tuple(r.blocking_closures),
+            tuple(r.blocking_sites),
             tuple(r.blocking_permits),
             tuple(r.restoring_permits),
             tuple(r.exits),
@@ -155,6 +158,7 @@ def merge_records(records: list[CoordinationRecord]) -> list[CoordinationRecord]
                     exits=cur.exits,
                     cause=cur.cause,
                     blocking_closures=cur.blocking_closures,
+                    blocking_sites=cur.blocking_sites,
                     blocking_permits=cur.blocking_permits,
                     restoring_permits=cur.restoring_permits,
                 )
@@ -178,6 +182,21 @@ def _edges_active_at(
         if any(w.start <= t < w.end for w in windows):
             active.add(edge_id)
     return frozenset(active)
+
+
+def _site_contains(site: "SiteWork", t: datetime, anchor: datetime) -> bool:
+    """Whether a site registration physically occupies its edge at ``t``."""
+    if site.started_at > t:
+        return False
+    if site.returned_at is not None:
+        return t < site.returned_at
+    if site.overdue_at is not None:
+        return True
+    if site.due_at <= anchor:
+        # Version-aware projection: no return is known and the deadline has
+        # already been reached at the report anchor.
+        return True
+    return t < site.due_at
 
 
 # ---------------------------------------------------------------------------
@@ -229,6 +248,15 @@ def evaluate_application(
             boundaries.add(w.start)
             boundaries.add(w.end)
 
+    relevant_sites: dict[str, list[Window]] = {}
+    for edge_id, windows in snapshot.site_windows().items():
+        for source_window in windows:
+            w = source_window.clip(win_start, win_end)
+            if w is not None:
+                relevant_sites.setdefault(edge_id, []).append(w)
+                boundaries.add(w.start)
+                boundaries.add(w.end)
+
     for w in candidate_windows:
         boundaries.add(w.start)
         boundaries.add(w.end)
@@ -240,6 +268,7 @@ def evaluate_application(
         blocked = (
             _edges_active_at(relevant_approved, t)
             | _edges_active_at(relevant_closures, t)
+            | _edges_active_at(relevant_sites, t)
             | _edges_active_at(candidate_occupations, t)
         )
         bad = blocked_entries(snapshot.network, blocked)
@@ -278,17 +307,32 @@ def _future_horizon(
     for c in snapshot.closures.values():
         if c.end is not None and c.end > anchor:
             ends.append(c.end)
+    for site in snapshot.site_works.values():
+        if site.returned_at is not None:
+            if site.returned_at > anchor:
+                ends.append(site.returned_at)
+        elif site.overdue_at is not None and site.overdue_at > anchor:
+            ends.append(site.overdue_at)
+        elif site.overdue_at is None and site.due_at > anchor:
+            ends.append(site.due_at)
 
     open_closures = [
         c for c in snapshot.closures.values()
         if c.end is None and c.start <= anchor
     ]
+    open_sites = [
+        s for s in snapshot.site_works.values()
+        if s.returned_at is None
+        and s.started_at <= anchor
+        and (s.overdue_at is not None and s.overdue_at <= anchor
+             or s.overdue_at is None and s.due_at <= anchor)
+    ]
 
     if not ends:
-        return None, None, {}, bool(open_closures)
+        return None, None, {}, bool(open_closures or open_sites)
 
     horizon = max(ends)
-    open_end = horizon if open_closures else None
+    open_end = horizon if (open_closures or open_sites) else None
     closures = snapshot.closure_windows(horizon)
     future_closures: dict[str, list[Window]] = {}
     for edge_id, windows in closures.items():
@@ -296,7 +340,7 @@ def _future_horizon(
         kept = [w for w in kept if w is not None]
         if kept:
             future_closures[edge_id] = kept
-    return horizon, open_end, future_closures, bool(open_closures)
+    return horizon, open_end, future_closures, bool(open_closures or open_sites)
 
 
 def coordination_report(snapshot: Snapshot, anchor: datetime) -> CoordinationReport:
@@ -319,14 +363,32 @@ def coordination_report(snapshot: Snapshot, anchor: datetime) -> CoordinationRep
             return CoordinationReport(
                 anchor=anchor, horizon_end=None, permits={}, unavoidable=[], joint=[]
             )
-        # No finite future work, but an emergency closure stands: every entry
-        # it blocks is unavoidable for an open-ended period. Nothing a permit
-        # removal could do, so no needs_coordination records exist.
-        active_open = frozenset(
+        # No finite future work, but an emergency closure or un-cleared site
+        # stands: every entry it blocks is unavoidable open-endedly.
+        active_closure_edges = frozenset(
             c.edge_id
             for c in snapshot.closures.values()
             if c.end is None and c.start <= anchor
         )
+        active_site_edges = frozenset(
+            s.edge_id
+            for s in snapshot.site_works.values()
+            if s.returned_at is None
+            and s.started_at <= anchor
+            and (
+                s.overdue_at is not None and s.overdue_at <= anchor
+                or s.overdue_at is None and s.due_at <= anchor
+            )
+        )
+        active_open = active_closure_edges | active_site_edges
+
+        def _site_ids_for_blocked_set() -> list[str]:
+            return sorted(
+                s.registration_id
+                for s in snapshot.site_works.values()
+                if s.edge_id in active_site_edges and s.returned_at is None
+            )
+
         unavoidable = [
             CoordinationRecord(
                 start=anchor,
@@ -338,8 +400,11 @@ def coordination_report(snapshot: Snapshot, anchor: datetime) -> CoordinationRep
                 blocking_closures=sorted(
                     c.closure_id
                     for c in snapshot.closures.values()
-                    if c.edge_id in active_open and c.start <= anchor
+                    if c.edge_id in active_closure_edges
+                    and c.end is None
+                    and c.start <= anchor
                 ),
+                blocking_sites=_site_ids_for_blocked_set(),
             )
             for b in blocked_entries(snapshot.network, active_open)
         ]
@@ -369,7 +434,18 @@ def coordination_report(snapshot: Snapshot, anchor: datetime) -> CoordinationRep
         if clipped:
             permit_occupations[p.permit_id] = clipped
 
+    site_windows: dict[str, list[Window]] = {}
+    for edge_id, windows in snapshot.site_windows(horizon, overdue_as_of=anchor).items():
+        kept = [w.clip(anchor, horizon) for w in windows]
+        kept = [w for w in kept if w is not None]
+        if kept:
+            site_windows[edge_id] = kept
+
     for windows in closure_windows.values():
+        for w in windows:
+            boundaries.add(w.start)
+            boundaries.add(w.end)
+    for windows in site_windows.values():
         for w in windows:
             boundaries.add(w.start)
             boundaries.add(w.end)
@@ -390,17 +466,20 @@ def coordination_report(snapshot: Snapshot, anchor: datetime) -> CoordinationRep
     for iv in intervals:
         t = iv.start
         closure_edges = _edges_active_at(closure_windows, t)
+        site_edges = _edges_active_at(site_windows, t)
+        baseline_edges = closure_edges | site_edges
         per_permit_edges: dict[str, frozenset[str]] = {
             pid: _edges_active_at(occ, t) for pid, occ in permit_occupations.items()
         }
         all_permit_edges = frozenset().union(*per_permit_edges.values()) if per_permit_edges else frozenset()
 
         baseline_blocked = {
-            (b.zone_id, b.entry): b for b in blocked_entries(snapshot.network, closure_edges)
+            (b.zone_id, b.entry): b
+            for b in blocked_entries(snapshot.network, baseline_edges)
         }
         full_blocked = {
             (b.zone_id, b.entry): b
-            for b in blocked_entries(snapshot.network, closure_edges | all_permit_edges)
+            for b in blocked_entries(snapshot.network, baseline_edges | all_permit_edges)
         }
 
         active_closures_at_t = sorted(
@@ -408,18 +487,24 @@ def coordination_report(snapshot: Snapshot, anchor: datetime) -> CoordinationRep
             for c in snapshot.closures.values()
             if c.edge_id in closure_edges and c.start <= t < (c.end or horizon)
         )
+        active_sites_at_t = sorted(
+            s.registration_id
+            for s in snapshot.site_works.values()
+            if _site_contains(s, t, anchor)
+        )
 
         # 1) unavoidable: blocked even after removing every construction occupation
         for key, b in baseline_blocked.items():
             unavoidable.append(
                 CoordinationRecord(
                     start=iv.start,
-                    end=_end(iv, closure_edges),
+                    end=_end(iv, baseline_edges),
                     zone_id=b.zone_id,
                     entry=b.entry,
                     exits=b.exits,
                     cause="unavoidable",
                     blocking_closures=active_closures_at_t,
+                    blocking_sites=active_sites_at_t,
                 )
             )
 
@@ -439,7 +524,9 @@ def coordination_report(snapshot: Snapshot, anchor: datetime) -> CoordinationRep
                 others = frozenset(
                     e for pid, edges in per_permit_edges.items() if pid != p.permit_id for e in edges
                 )
-                without_p = blocked_entries(snapshot.network, closure_edges | others)
+                without_p = blocked_entries(
+                    snapshot.network, baseline_edges | others
+                )
                 still_blocked = any(x.zone_id == zone_id and x.entry == entry for x in without_p)
                 if still_blocked:
                     continue
@@ -447,12 +534,13 @@ def coordination_report(snapshot: Snapshot, anchor: datetime) -> CoordinationRep
                 records[p.permit_id].append(
                     CoordinationRecord(
                         start=iv.start,
-                        end=_end(iv, closure_edges),
+                        end=_end(iv, baseline_edges),
                         zone_id=zone_id,
                         entry=entry,
                         exits=b.exits,
                         cause="needs_coordination",
                         blocking_closures=active_closures_at_t,
+                        blocking_sites=active_sites_at_t,
                         blocking_permits=active_permit_ids,
                         restoring_permits=[p.permit_id],
                     )
@@ -463,12 +551,13 @@ def coordination_report(snapshot: Snapshot, anchor: datetime) -> CoordinationRep
                 joint.append(
                     CoordinationRecord(
                         start=iv.start,
-                        end=_end(iv, closure_edges),
+                        end=_end(iv, baseline_edges),
                         zone_id=zone_id,
                         entry=entry,
                         exits=b.exits,
                         cause="joint_action_required",
                         blocking_closures=active_closures_at_t,
+                        blocking_sites=active_sites_at_t,
                         blocking_permits=active_permit_ids,
                         restoring_permits=active_permit_ids,
                     )
@@ -570,12 +659,17 @@ def earliest_free_entry(
 
 
 def travel_blockers(
-    snapshot: Snapshot, exclude_vehicle: str | None = None
+    snapshot: Snapshot,
+    exclude_vehicle: str | None = None,
+    as_of: datetime | None = None,
 ) -> dict[str, list[Window]]:
     """Everything a new rescue trip must avoid on each edge."""
     out: dict[str, list[Window]] = {}
 
     for edge_id, windows in snapshot.permit_windows(OPEN_END).items():
+        out.setdefault(edge_id, []).extend(windows)
+
+    for edge_id, windows in snapshot.site_windows(OPEN_END, overdue_as_of=as_of).items():
         out.setdefault(edge_id, []).extend(windows)
 
     for closure in snapshot.closures.values():
@@ -768,6 +862,60 @@ def interruption_for_closure(
         stop_node = reservation.origin
         stop_arrival = processed_at
     return {
+        "reservation_id": reservation.reservation_id,
+        "vehicle_id": reservation.vehicle_id,
+        "destination": reservation.destination,
+        "kept_legs": [leg_to_payload(leg) for leg in kept],
+        "released_legs": [leg_to_payload(leg) for leg in released],
+        "stop_node": stop_node,
+        "stop_arrival": stop_arrival,
+    }
+
+
+def interruption_for_site_deadline(
+    reservation: Reservation,
+    site_by_edge: dict[str, "SiteWork"],
+    deadline: datetime,
+) -> dict | None:
+    """Release future legs hit by an un-cleared site at its return deadline.
+
+    Entry at exactly the deadline counts as not yet entered and is released.
+    Legs entered strictly before the deadline are retained, including a leg
+    whose exit is after the deadline. Confirmed trips and the retained prefix
+    of already interrupted trips are both checked.
+    """
+    if reservation.status not in ("confirmed", "interrupted"):
+        return None
+
+    cut_at = None
+    site = None
+    for index, leg in enumerate(reservation.legs):
+        if leg.edge_id in site_by_edge and leg.enter_at >= deadline:
+            cut_at = index
+            site = site_by_edge[leg.edge_id]
+            break
+    if cut_at is None or site is None:
+        return None
+
+    kept = reservation.legs[:cut_at]
+    released = reservation.legs[cut_at:]
+    if kept:
+        stop_node = kept[-1].to_node
+        stop_arrival = kept[-1].exit_at
+    elif reservation.legs:
+        # A renewed itinerary can start at a prior stop even though the
+        # reservation's nominal origin remains the original origin.
+        stop_node = reservation.legs[0].from_node
+        # A first-leg cut becomes renewable at the promised return deadline.
+        stop_arrival = deadline
+    else:
+        stop_node = reservation.origin
+        stop_arrival = deadline
+    return {
+        "registration_id": site.registration_id,
+        "site_id": site.registration_id,
+        "permit_id": site.permit_id,
+        "edge_id": site.edge_id,
         "reservation_id": reservation.reservation_id,
         "vehicle_id": reservation.vehicle_id,
         "destination": reservation.destination,

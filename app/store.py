@@ -27,6 +27,7 @@ from .models import (
     Permit,
     Reservation,
     Snapshot,
+    SiteWork,
     SUBSIDY,
     TripLeg,
     Voucher,
@@ -58,6 +59,9 @@ PERMIT_REJECTED = "permit_rejected"
 PERMIT_WITHDRAWN = "permit_withdrawn"
 CLOSURE_STARTED = "closure_started"
 CLOSURE_ENDED = "closure_ended"
+SITE_WORK_STARTED = "site_work_started"
+SITE_WORK_OVERDUE = "site_work_overdue"
+SITE_WORK_RETURNED = "site_work_returned"
 RESERVATION_CONFIRMED = "reservation_confirmed"
 RESERVATION_RENEWED = "reservation_renewed"
 FINANCE_ENABLED = "finance_enabled"
@@ -87,6 +91,14 @@ class EventStore:
         with self._connect() as conn:
             row = conn.execute("SELECT COALESCE(MAX(version), 0) AS v FROM events").fetchone()
             return int(row["v"])
+
+    def has_event_type(self, event_type: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM events WHERE event_type = ? LIMIT 1",
+                (event_type,),
+            ).fetchone()
+            return row is not None
 
     # -- writes ------------------------------------------------------------
 
@@ -119,6 +131,44 @@ class EventStore:
             conn.commit()
             return int(cur.lastrowid)
 
+    def append_many(
+        self,
+        events: list[tuple[str, dict[str, Any], datetime | None]],
+        expected_version: int | None,
+    ) -> list[int]:
+        """Append several events in one serialized transaction.
+
+        The whole batch shares one optimistic-concurrency base. It commits as
+        one atomic database transaction: external readers either see none of
+        the generated versions or the complete batch.
+        """
+        if not events:
+            return []
+        now = utcnow()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT COALESCE(MAX(version), 0) AS v FROM events").fetchone()
+            head = int(row["v"])
+            if expected_version is not None and expected_version != head:
+                conn.rollback()
+                raise ConflictError(expected_version, head)
+            versions: list[int] = []
+            for event_type, payload, effective_at in events:
+                eff = effective_at or now
+                cur = conn.execute(
+                    "INSERT INTO events (event_type, payload, created_at, effective_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        event_type,
+                        json.dumps(payload, separators=(",", ":")),
+                        to_iso(now),
+                        to_iso(eff),
+                    ),
+                )
+                versions.append(int(cur.lastrowid))
+            conn.commit()
+            return versions
+
     def load_events(self, at_version: int | None = None) -> list[sqlite3.Row]:
         with self._connect() as conn:
             if at_version is None:
@@ -143,6 +193,7 @@ class EventStore:
         permits: dict[str, Permit] = {}
         closures: dict[str, Closure] = {}
         reservations: dict[str, Reservation] = {}
+        site_works: dict[str, SiteWork] = {}
         daily_rate: int | None = None
         daily_rate_seq = 0
         funds: dict[str, Fund] = {}
@@ -216,6 +267,9 @@ class EventStore:
                     r.status = "interrupted"
                     r.interrupted_version = row["version"]
                     r.interrupted_at = effective_at
+                    r.interruption_reason = "emergency_closure"
+                    r.interruption_source_type = "closure"
+                    r.interruption_source_id = payload["closure_id"]
                     r.stop_node = item["stop_node"]
                     r.stop_arrival = parse_iso(item["stop_arrival"])
                     r.legs = [_build_leg(leg) for leg in item["kept_legs"]]
@@ -225,6 +279,58 @@ class EventStore:
                 c = closures[payload["closure_id"]]
                 c.end = effective_at
                 c.ended_version = row["version"]
+
+            elif etype == SITE_WORK_STARTED:
+                site = SiteWork(
+                    registration_id=payload["registration_id"],
+                    permit_id=payload["permit_id"],
+                    edge_id=payload["edge_id"],
+                    started_at=effective_at,
+                    due_at=parse_iso(payload["due_at"]),
+                    created_version=row["version"],
+                )
+                site_works[site.registration_id] = site
+
+            elif etype == SITE_WORK_OVERDUE:
+                overdue_items = payload.get("overdues", payload.get("sites", []))
+                for item in overdue_items:
+                    site = site_works[item["registration_id"]]
+                    site.status = "overdue"
+                    site.overdue_at = effective_at
+                    site.overdue_version = row["version"]
+
+                for item in payload.get("interruptions", []):
+                    r = reservations[item["reservation_id"]]
+                    new_released = [_build_leg(leg) for leg in item.get("released_legs", [])]
+                    # A second deadline can cut a still-retained prefix of an
+                    # already interrupted trip. Preserve the earlier released
+                    # suffix after the newly cut suffix in itinerary order.
+                    # Renewal starts a replacement itinerary, in which case the
+                    # latest cut is the relevant released set.
+                    prior_released = list(r.released_legs)
+                    if r.interrupted_version is None or r.status == "confirmed":
+                        r.released_legs = new_released
+                    else:
+                        r.released_legs = new_released + prior_released
+                    r.status = "interrupted"
+                    r.interrupted_version = row["version"]
+                    r.interrupted_at = effective_at
+                    r.interruption_reason = "site_overdue"
+                    r.interruption_source_type = "site_work"
+                    r.interruption_source_id = item.get("registration_id") or item.get("site_id")
+                    r.stop_node = item["stop_node"]
+                    r.stop_arrival = parse_iso(item["stop_arrival"])
+                    r.legs = [_build_leg(leg) for leg in item["kept_legs"]]
+                    registration_id = item.get("registration_id") or item.get("site_id")
+                    if registration_id and registration_id in site_works:
+                        summary = dict(item)
+                        site_works[registration_id].interruptions.append(summary)
+
+            elif etype == SITE_WORK_RETURNED:
+                site = site_works[payload["registration_id"]]
+                site.status = "returned"
+                site.returned_at = effective_at
+                site.returned_version = row["version"]
 
             elif etype == RESERVATION_CONFIRMED:
                 reservations[payload["reservation_id"]] = _build_reservation(payload, row["version"])
@@ -237,6 +343,9 @@ class EventStore:
                 r.confirmed_version = row["version"]
                 r.interrupted_version = None
                 r.interrupted_at = None
+                r.interruption_reason = None
+                r.interruption_source_type = None
+                r.interruption_source_id = None
                 r.stop_node = None
                 r.stop_arrival = None
 
@@ -323,6 +432,7 @@ class EventStore:
             permits=permits,
             closures=closures,
             reservations=reservations,
+            site_works=site_works,
             daily_rate=daily_rate,
             daily_rate_seq=daily_rate_seq,
             funds=funds,
